@@ -28,6 +28,19 @@
    → 連去 GBF 分頁 → 清未確認バトル → 開始刷
 3. 停止：console 按 `Ctrl+C`（或者直接關 console；Chrome 會跟住閂）
 
+**桌面捷徑**：已經幫你建好 `桌面\GBF 自動刷本 CDP.lnk`（指向呢個 bat、用 Chrome 圖示）。
+如果冇咗，可以自己拉個捷徑，或者右鍵 bat → 傳送到 → 桌面（建立捷徑）。
+
+### ⚠️ .bat 有兩個實測坑（已修正）
+
+1. **行尾一定要 CRLF**：UTF-8 + LF 嘅 `.bat` 會令 cmd.exe 解析亂碼
+   （實測會出 `'d' is not recognized...` 之類），所以 repo 加咗
+   `.gitattributes`（`*.bat text eol=crlf`）防止再走樣。
+2. **`py -3` 唔一定係你想要嗰個 Python**：本機實測 `py -3` → Python **3.15**，
+   嗰個**冇裝 numpy/PIL**；有裝嘅係 `python` → Python 3.12。
+   所以 bat 而家會**逐個候選 interpreter 試 `import numpy, PIL`**，
+   揀第一個真係裝好嘅（唔再盲信 `py -3`）。
+
 ⚠️ 唔好將 Chrome 視窗**最小化**（rAF 會停、畫面唔更新）；擺後面、擺另一邊、
 擺螢幕外都冇問題（實測 `visibilityState` 保持 visible、timer 同畫面都照跑）。
 
