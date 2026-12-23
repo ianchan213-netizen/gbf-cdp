@@ -148,6 +148,7 @@ LIST_URL = None     # 返回列表要 navigate 到哪裡
 PORT = None
 STOPPED = False     # 安全停止後就不再送出任何輸入
 BATTLES_DONE = 0
+MAX_BATTLES = 0     # >0 時打到這麼多場就正常結束（方便做有界的測試）
 KEEP_CHROME = False
 _MOUSE = [300, 300]   # 上次送出到頁面的 hover 位置（CDP 讀不到真實 hover，所以自己記錄）
 _VP = [None]
@@ -638,6 +639,17 @@ def click_viewport(tx, ty, jit=4, label=None):
 #               因為候選卡片本來就可能還在畫面外（要靠捲動才進得來）。
 # __interactable：__visible 再加上 hit-test，確認中心點真的會打到它。
 #               只用於「馬上要按下去」的目標。
+#
+# ⚠️ hit-test 不能只比對「目標自己」。
+# 實測 GBF 的救援卡片是：
+#     div.btn-multi-raid                    ← 卡片本體
+#       ├─ div.prt-raid-gauge               ← 我們瞄準的 HP 條
+#       └─ div.prt-button-cover             ← 真正接收點擊的圖層（兄弟節點！）
+# 所以 elementFromPoint() 在 HP 條中心拿到的會是 .prt-button-cover，
+# `hit === el || el.contains(hit)` 永遠不成立，變成整張卡片都點不到。
+# 正確做法是先往上找出這個元素所屬的「可點擊單位」（__owner），再判斷 hit 是否
+# 落在那個單位裡面 —— 這樣既容得下 GBF 的覆蓋層，又仍然擋得住「被別的兄弟節點
+# 完全蓋住」的按鈕。
 INTERACTABLE_JS = """
 const __visible = function (el) {
   if (!el || el.nodeType !== 1) return false;
@@ -653,6 +665,18 @@ const __visible = function (el) {
   }
   return true;
 };
+// 這個元素所屬的「可點擊單位」：往上找最近的 <a>/<button>/<input>/<label>，
+// 或是 class 以 btn 開頭的容器。找不到就回傳自己。
+const __owner = function (el) {
+  for (let p = el; p && p.nodeType === 1; p = p.parentElement) {
+    const tag = p.tagName;
+    if (tag === 'A' || tag === 'BUTTON' || tag === 'INPUT' || tag === 'LABEL') return p;
+    const cls = typeof p.className === 'string' ? p.className : '';
+    if (cls.split(' ').some(function (c) { return c.indexOf('btn') === 0; })) return p;
+    if (p === document.body || p === document.documentElement) break;
+  }
+  return el;
+};
 const __interactable = function (el) {
   if (!__visible(el)) return false;
   const r = el.getBoundingClientRect();
@@ -662,8 +686,10 @@ const __interactable = function (el) {
   let hit = null;
   try { hit = document.elementFromPoint(cx, cy); } catch (e) { return true; }
   if (!hit) return true;          // 問不到就別擋，寧可放行也不要誤殺
-  // 中心點最上層必須是它自己或它的子孫；被兄弟節點蓋住就代表點不到
-  return hit === el || el.contains(hit);
+  // 中心點最上層必須落在同一個可點擊單位裡（自己、自己的子孫、或所屬容器的子孫）
+  if (hit === el || el.contains(hit)) return true;
+  const owner = __owner(el);
+  return hit === owner || owner.contains(hit);
 };
 """.strip()
 
@@ -1352,6 +1378,9 @@ def run(dry=False):
             if CFG['unclaimed_every'] and BATTLES_DONE % CFG['unclaimed_every'] == 0:
                 log('打了 %d 場 -> 順便清未確認バトル（5 件以上會封鎖參戰）' % BATTLES_DONE)
                 clear_unclaimed()
+            if MAX_BATTLES and BATTLES_DONE >= MAX_BATTLES:
+                log('已達 --max-battles %d -> 正常結束（會走 shutdown 收尾）' % MAX_BATTLES)
+                return
         except KeyboardInterrupt:
             print('STOP')
             break
@@ -1494,7 +1523,7 @@ def install_signal_handlers():
 
 
 def main():
-    global PORT, LIST_URL, TARGET_ID, KEEP_CHROME
+    global PORT, LIST_URL, TARGET_ID, KEEP_CHROME, MAX_BATTLES
     parser = argparse.ArgumentParser(description='GBF 自動刷本（CDP 版：不搶滑鼠、不搶 foreground）')
     parser.add_argument('--port', type=int, help='連線到已經開著的 debug port（不開新 Chrome）')
     parser.add_argument('--chrome', help='chrome.exe 路徑')
@@ -1510,9 +1539,12 @@ def main():
                         help='結束時保留 debug Chrome（預設只關閉「本次啟動」的那一個）')
     parser.add_argument('--notify', action='store_true',
                         help='安全停止時額外跳 MessageBox 通知（預設只有音效＋console）')
+    parser.add_argument('--max-battles', type=int, default=0,
+                        help='打到這麼多場就正常結束（0 = 不限；做有界測試用）')
     args = parser.parse_args()
 
     KEEP_CHROME = args.keep_chrome
+    MAX_BATTLES = max(0, args.max_battles)
     CFG['notify_popup'] = bool(args.notify)
     install_signal_handlers()
 

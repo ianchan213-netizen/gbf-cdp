@@ -68,6 +68,9 @@ python gbf_cdp.py --keep-chrome
 
 :: 安全停止時額外跳一個 MessageBox（預設只有音效＋console）
 python gbf_cdp.py --notify
+
+:: 打到 1 場就正常結束（0 = 不限；做有界測試用，會走完整的收尾流程）
+python gbf_cdp.py --max-battles 1
 ```
 
 ## ⚠️ 兩個一定要知道的實測限制
@@ -239,11 +242,31 @@ debug port 也明確加上 `--remote-debugging-address=127.0.0.1`（實測 `nets
 | 函式 | 檢查內容 | 用在哪 |
 |---|---|---|
 | `__visible(el)` | 尺寸、`display`、`visibility`、`pointer-events`、`opacity`、祖先的 `aria-hidden` / `inert` | 卡片掃描（`CARDS_JS`）—— 候選可能還在畫面外，不能做 hit-test |
-| `__interactable(el)` | `__visible` **加上** `document.elementFromPoint()` hit-test，確認中心點最上層就是它自己或它的子孫 | 所有「馬上要按下去」的目標 |
+| `__interactable(el)` | `__visible` **加上** `document.elementFromPoint()` hit-test | 所有「馬上要按下去」的目標 |
+
+⚠️ **hit-test 不能只比對「目標自己」** —— 這是實測踩到的坑。GBF 的救援卡片結構是：
+
+```
+div.btn-multi-raid              ← 卡片本體
+  ├─ div.prt-raid-gauge         ← 我們瞄準的 HP 條
+  └─ div.prt-button-cover       ← 真正接收點擊的圖層（兄弟節點！）
+```
+
+`elementFromPoint()` 在 HP 條中心拿到的是 `.prt-button-cover`，跟 `.prt-raid-gauge`
+是**兄弟**關係，所以 `hit === el || el.contains(hit)` 永遠不成立 —— 實測會讓
+**28/28 次卡片點擊全部失敗**（`卡片 N 點不到`）。
+
+所以 `__interactable` 會先用 `__owner()` 往上找出這個元素所屬的「可點擊單位」
+（最近的 `<a>` / `<button>` / `<input>` / `<label>`，或 class 以 `btn` 開頭的容器），
+再判斷 hit 是否落在那個單位裡面。這樣既容得下 GBF 的覆蓋層，又仍然擋得住
+「被別的兄弟節點完全蓋住」的按鈕。
 
 `tests/live_probe.py` 用真的誘餌驗證（透明 6×6 假按鈕、被兄弟節點蓋住的按鈕、
 `aria-hidden` 子樹、透明誘餌卡片）。實測：**舊版會點到 (608, 123) 那個透明誘餌，
 新版點到 (200, 150) 真的按鈕。**
+
+另外用唯讀方式把正式版 JS 直接打到真的 GBF 頁面上確認過：`.btn-search-refresh`
+`(502, 297)`、`.btn-search-switch.slot4` `(475, 378)` —— 與下面的校準記錄一致。
 
 ### R2. 不再往遊戲頁面寫全域變數
 
