@@ -338,6 +338,7 @@ def launch_chrome(port, profile_dir=None, url=DEFAULT_URL, chrome=None, extra=()
 
     唔會加 --enable-automation／--headless。加咗一堆 disable-background-* 旗標，
     係要令個分頁喺背景／被遮住時唔會被 Chrome 節流（renderer 停咗就截唔到畫面）。
+    回傳 Popen（呼叫者想收拾就先 terminate 佢）。
     """
     chrome = chrome or find_chrome()
     if not chrome:
@@ -356,8 +357,7 @@ def launch_chrome(port, profile_dir=None, url=DEFAULT_URL, chrome=None, extra=()
     ]
     args += list(extra)
     args.append(url)
-    subprocess.Popen(args, close_fds=True)
-    return profile_dir
+    return subprocess.Popen(args, close_fds=True)
 
 
 def wait_debug_port(port, timeout=45.0):

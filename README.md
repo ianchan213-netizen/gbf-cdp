@@ -112,6 +112,28 @@ viewport 座標。所以：
 python -m unittest discover -s tests -v
 ```
 
+## 真實 Chrome 整合測試（唔會碰你嘅遊戲／profile）
+
+```bat
+python tests/live_selftest.py            :: headless，唔會開任何窗
+python tests/live_selftest.py --headed   :: 開真窗但擺喺螢幕外（-4000,-4000）
+```
+
+會開一個**獨立 temp profile** 嘅 Chrome，載入本地 `file://` 測試頁，行 27–28 項檢查：
+handshake、`/json/list` 搵 target、`Runtime.evaluate`、`Page.captureScreenshot`、
+`Input.dispatchMouseEvent`（一定要 `isTrusted:true`）、`gbf_cdp` 各函數、捲動、
+reload、CAPTCHA 唔誤報，以及**背景時畫面仲有冇更新**。
+
+實測結果（Chrome 159，2026-12）：
+
+- 全部 27 項通過（headless 同 headed 都係）
+- CDP 派嘅滑鼠事件係 `isTrusted: true`，序列 `mousemove → mousedown(buttons=1) → mouseup(buttons=0) → click`
+- 截圖大細 == viewport 大細（所以圖上 pixel == click 座標）
+- 視窗擺喺螢幕外（唔係前景）時：`visibilityState: visible`、`setInterval` 冇被節流、
+  `requestAnimationFrame` 照跑、兩次截圖內容唔同 → **可以邊掛邊用部機**
+- ⚠️ **視窗縮到最細**時：`rAF` 會停（`+0`）→ 畫面唔再更新。所以**唔好最小化**，
+  擺後面／擺另一邊／擺螢幕外都冇問題
+
 ## 備註
 
 - 只供個人備份／研究用途；自動化違反遊戲條款，風險自負。

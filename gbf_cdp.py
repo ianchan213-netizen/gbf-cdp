@@ -272,8 +272,7 @@ def viewport():
 def screenshot():
     """viewport 截圖，scale=1，所以圖上 pixel == viewport CSS px == click 座標。"""
     info = evaluate(VIEWPORT_JS) or {}
-    width = int(info.get('w') or viewport()[0])
-    height = int(info.get('h') or viewport()[1])
+    width, height = viewport()          # clientWidth/Height：唔會包埋 scrollbar
     result = cdp_call('Page.captureScreenshot', {
         'format': 'png',
         'fromSurface': True,
@@ -399,6 +398,7 @@ def reload(tag='reload'):
     """等同 F5（用 CDP，唔需要前景窗）。"""
     cdp_call('Page.reload', {'ignoreCache': False}, timeout=25)
     log(tag, '-> Page.reload')
+    return True
 
 
 SCROLL_FIND_JS = """
