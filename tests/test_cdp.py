@@ -914,13 +914,14 @@ class AnimationSkipTests(unittest.TestCase):
         g.CFG['anim_skip_markers'] = self._markers
         g.SKIP_CUTIN = self._skip_cutin
 
-    def test_skip_cutin_defaults_to_off(self):
-        """實測 reload 比直接等更慢，所以預設必須是關的。"""
+    def test_skip_cutin_defaults_to_on(self):
+        """預設開啟；--no-skip-cutin 可以關掉。"""
         import argparse
         parser = argparse.ArgumentParser()
-        parser.add_argument('--skip-cutin', action='store_true')
-        self.assertFalse(parser.parse_args([]).skip_cutin)
-        self.assertFalse(g.SKIP_CUTIN, 'module 預設值也要是 False')
+        parser.add_argument('--no-skip-cutin', action='store_true')
+        self.assertFalse(parser.parse_args([]).no_skip_cutin)
+        self.assertTrue(parser.parse_args(['--no-skip-cutin']).no_skip_cutin)
+        self.assertTrue(g.SKIP_CUTIN, 'module 預設值要是 True')
 
     def test_cutin_selector_is_only_compiled_into_the_probe_when_enabled(self):
         tab = FakeTab(battle={'turn': '1', 'ready': True})

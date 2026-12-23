@@ -179,24 +179,25 @@ def main():
         check('沒有驗證節點 -> marks 是空陣列', st.get('marks') == [], repr(st.get('marks')))
         check('沒有 cut-in -> cutin 是空字串', st.get('cutin') == '', repr(st.get('cutin')))
 
-        # ---- 長動畫偵測（--skip-cutin，預設關；這裡明確打開才驗）----
+        # ---- 長動畫偵測（預設開啟）----
         session.evaluate('window.__showCutin("ケーニヒ・ベシュテレン")')
-        check('--skip-cutin 關閉時，就算畫面有 cut-in 也不回報（probe 沒編進去）',
-              g.battle_state().get('cutin') == '', repr(g.battle_state().get('cutin')))
-        g.SKIP_CUTIN = True
+        cutin = g.battle_state().get('cutin') or ''
+        check('預設（開啟）probe 抓到 cut-in 文字', 'ケーニヒ・ベシュテレン' in cutin,
+              repr(cutin))
+        check('find_anim_marker 認得這個 cut-in',
+              g.find_anim_marker(cutin) == 'ケーニヒ・ベシュテレン')
+        check('anim_skip_reason 會叫我們 reload',
+              'ケーニヒ・ベシュテレン' in (g.anim_skip_reason(cutin, 0, 1.0, False) or ''),
+              repr(g.anim_skip_reason(cutin, 0, 1.0, False)))
+        g.SKIP_CUTIN = False
         try:
-            cutin = g.battle_state().get('cutin') or ''
-            check('開啟後 probe 抓到 cut-in 文字', 'ケーニヒ・ベシュテレン' in cutin, repr(cutin))
-            check('find_anim_marker 認得這個 cut-in',
-                  g.find_anim_marker(cutin) == 'ケーニヒ・ベシュテレン')
-            check('anim_skip_reason 會叫我們 reload',
-                  'ケーニヒ・ベシュテレン' in (g.anim_skip_reason(cutin, 0, 1.0, False) or ''),
-                  repr(g.anim_skip_reason(cutin, 0, 1.0, False)))
-            session.evaluate('window.__hideCutin()')
-            check('cut-in 消失後就不再觸發',
-                  g.find_anim_marker(g.battle_state().get('cutin')) is None)
+            check('--no-skip-cutin 時 probe 不再回報 cut-in（省掉每輪一次查詢）',
+                  g.battle_state().get('cutin') == '', repr(g.battle_state().get('cutin')))
         finally:
-            g.SKIP_CUTIN = False
+            g.SKIP_CUTIN = True
+        session.evaluate('window.__hideCutin()')
+        check('cut-in 消失後就不再觸發',
+              g.find_anim_marker(g.battle_state().get('cutin')) is None)
 
         # ---- 回合變化 ----
         session.evaluate('window.__setTurn(7)')

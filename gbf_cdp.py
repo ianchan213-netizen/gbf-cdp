@@ -103,6 +103,7 @@ CFG = {
     'anim_skip_markers': ('ケーニヒ・ベシュテレン',),
     'anim_skip_after': 60.0,          # 備援：等超過這麼久還沒轉回合也 reload 一次
     'anim_skip_max': 3,               # 一場最多 reload 幾次（避免無限迴圈）
+    'anim_skip_ready_wait': 20.0,     # reload 後等 FULL 出現的上限（等到了要補按）
     # 招式 cut-in 的容器。實測 GBF 是 DIV.prt-cutin > DIV.txt-cutin-party。
     # probe 每一輪都會讀它的 textContent（單一小元素，很便宜），所以偵測窗口
     # 比讀整頁 innerText（banner 只出現約 1 秒）寬得多。
@@ -163,7 +164,7 @@ STOPPED = False     # 安全停止後就不再送出任何輸入
 BATTLES_DONE = 0
 MAX_BATTLES = 0     # >0 時打到這麼多場就正常結束（方便做有界的測試）
 KEEP_CHROME = False
-SKIP_CUTIN = False  # --skip-cutin：偵測到長動畫就 reload 跳過。實測通常更慢，預設關
+SKIP_CUTIN = True   # 偵測到長動畫（cut-in）就 reload 跳過；--no-skip-cutin 可關
 _MOUSE = [300, 300]   # 上次送出到頁面的 hover 位置（CDP 讀不到真實 hover，所以自己記錄）
 _VP = [None]
 
@@ -1446,8 +1447,16 @@ def run(dry=False):
                     reload('skip long animation')
                     if before_doc is not None:
                         wait_new_document(before_doc, 20.0)
-                    log('  （reload + 等新 document 花了 %.1fs；之後等回合轉換）'
-                        % (time.time() - t_reload))
+                    # reload 之後遊戲會停在「等輸入」的狀態。不在這裡補按一次 FULL，
+                    # 回合數字就永遠不會動，整場會空轉到 battle_turn_wait 逾時 ——
+                    # 這才是之前量到「變慢」的原因，不是 reload 本身貴。
+                    st2 = wait_battle_ready(CFG['anim_skip_ready_wait'])
+                    if st2 and click_full():
+                        log('  reload 後補按 FULL（TURN %s），從 reload 起算 %.1fs'
+                            % (st2.get('turn'), time.time() - t_reload))
+                    else:
+                        log('  ！reload 後 %.1fs 內等不到 FULL（沒有補按，會繼續等回合）'
+                            % (time.time() - t_reload))
                     interval = CFG['poll_min']          # reload 之後重新加速輪詢
                     continue
                 now = time.time()
@@ -1628,14 +1637,13 @@ def main():
                         help='安全停止時額外跳 MessageBox 通知（預設只有音效＋console）')
     parser.add_argument('--max-battles', type=int, default=0,
                         help='打到這麼多場就正常結束（0 = 不限；做有界測試用）')
-    parser.add_argument('--skip-cutin', action='store_true',
-                        help='偵測到長動畫（cut-in）就 reload 跳過。實測通常比直接等更慢，'
-                             '所以預設關閉；想試再開')
+    parser.add_argument('--no-skip-cutin', action='store_true',
+                        help='關閉長動畫跳過（預設會偵測到 cut-in 就 reload）')
     args = parser.parse_args()
 
     KEEP_CHROME = args.keep_chrome
     MAX_BATTLES = max(0, args.max_battles)
-    SKIP_CUTIN = args.skip_cutin
+    SKIP_CUTIN = not args.no_skip_cutin
     CFG['notify_popup'] = bool(args.notify)
     install_signal_handlers()
 
