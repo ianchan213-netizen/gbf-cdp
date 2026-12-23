@@ -3,6 +3,7 @@ __pycache__/
 .venv/
 gbf_cdp.log
 .debug_port
+_page.png
 debug_*.png
 captcha_stop.png
 chrome-profile/

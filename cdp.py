@@ -333,12 +333,16 @@ def chrome_running():
     return b'chrome.exe' in (out.stdout or b'')
 
 
-def launch_chrome(port, profile_dir=None, url=DEFAULT_URL, chrome=None, extra=()):
+def launch_chrome(port, profile_dir=None, url=DEFAULT_URL, chrome=None, extra=(), detach=True):
     """開一個帶 debug port 嘅 Chrome。
 
     唔會加 --enable-automation／--headless。加咗一堆 disable-background-* 旗標，
     係要令個分頁喺背景／被遮住時唔會被 Chrome 節流（renderer 停咗就截唔到畫面）。
     回傳 Popen（呼叫者想收拾就先 terminate 佢）。
+
+    detach=True：令 Chrome 唔會跟住呢個 console／父 process 一齊死
+    （Windows 上要 CREATE_BREAKAWAY_FROM_JOB，否則父 process 收工時 job object
+    會連 Chrome 一齊殺；實測過：唔 detach 嘅話 Chrome 一完成個 command 就消失）。
     """
     chrome = chrome or find_chrome()
     if not chrome:
@@ -357,7 +361,14 @@ def launch_chrome(port, profile_dir=None, url=DEFAULT_URL, chrome=None, extra=()
     ]
     args += list(extra)
     args.append(url)
-    return subprocess.Popen(args, close_fds=True)
+    flags = 0
+    if detach and os.name == 'nt':
+        flags = 0x00000008 | 0x01000000          # DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB
+    try:
+        return subprocess.Popen(args, close_fds=True, creationflags=flags)
+    except OSError:
+        # job object 唔准 breakaway：退返做普通 spawn
+        return subprocess.Popen(args, close_fds=True)
 
 
 def wait_debug_port(port, timeout=45.0):

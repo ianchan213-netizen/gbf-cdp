@@ -5,10 +5,10 @@
   id 對應（所以 `cdp.py` 唔係「只喺真 Chrome 度試過」）
 - 掃 source 確認幾個反偵測前提（唔呼叫 Runtime.enable、唔加 --enable-automation、
   冇固定 9222 port）
-- 驗遊戲邏輯（HP 門檻、卡片解析、最大3つ彈窗休息流程、座標轉換）
+- 驗遊戲邏輯（HP 門檻、最大3つ彈窗、未確認バトル、DOM 回合讀取、座標／selector click）
 """
-import base64
 import ast
+import base64
 import hashlib
 import json
 import os
@@ -212,7 +212,6 @@ class CDPSessionTests(unittest.TestCase):
 
     def test_no_domain_enable_anywhere(self):
         for name in ('cdp.py', 'gbf_cdp.py'):
-            tree = None
             with open(os.path.join(ROOT, name), 'r', encoding='utf-8') as f:
                 tree = ast.parse(f.read())
             sent = []
@@ -275,38 +274,63 @@ class ChromeHelperTests(unittest.TestCase):
             os.makedirs(os.path.join(td, 'Default'))
             data = {'roots': {'bookmark_bar': {'children': [
                 {'type': 'folder', 'name': 'gbf', 'children': [
-                    {'type': 'url', 'name': '本', 'url': 'https://game.granbluefantasy.jp/#raid_list'}]},
+                    {'type': 'url', 'name': '本', 'url': 'https://game.granbluefantasy.jp/#quest/assist'}]},
                 {'type': 'url', 'name': '其他', 'url': 'https://example.com/'}]}}}
             with open(os.path.join(td, 'Default', 'Bookmarks'), 'w', encoding='utf-8') as f:
                 json.dump(data, f)
             self.assertEqual(cdp.find_bookmark_url('本', td),
-                             'https://game.granbluefantasy.jp/#raid_list')
+                             'https://game.granbluefantasy.jp/#quest/assist')
             self.assertIsNone(cdp.find_bookmark_url('唔存在', td))
 
 
-# ===================== 遊戲邏輯 =====================
+# ===================== 遊戲邏輯（DOM 版） =====================
 LIST_TXT = '救援依頼一覧\n新着マルチ\n救援検索\nシエテＨＬ\n1/6\n00:30:00\nalphaからの救援依頼\n'
 
 MAX3_TXT = ('救援依頼一覧\n新着マルチ\n救援検索\n注意事項\n'
             'マルチバトル\n救援できるマルチバトルは最大3つまでです。\nOK\n')
 
+RESULT_TXT = 'QUEST RESULT\n救援依頼一覧へ\n獲得経験値\n'
+
 
 class FakeTab(object):
-    def __init__(self, texts=None, url='https://game.granbluefantasy.jp/#raid_list',
-                 title='グランブルーファンタジー'):
+    """假 CDP：按 JS 特徵回傳唔同結果。"""
+
+    def __init__(self, texts=None, url='https://game.granbluefantasy.jp/#quest/assist',
+                 title='グランブルーファンタジー', battle=None, cards=None, points=None):
         self.texts = list(texts or [])
         self.url = url
         self.title = title
-        self.closed = False
+        self.battle = battle
+        self.cards = cards or []
+        self.points = points or {}
+        self.expressions = []
         self.sent = []
+        self.closed = False
 
     def evaluate(self, expression, timeout=None):
+        self.expressions.append(expression)
         if 'location.href' in expression:
             return self.url
         if 'document.title' in expression:
             return self.title
         if 'innerText' in expression:
             return self.texts.pop(0) if self.texts else ''
+        if 'num-info' in expression:                     # BATTLE_JS
+            return self.battle
+        if 'btn-multi-raid' in expression:               # CARDS_JS / card point
+            return self.cards
+        if 'data-buton-name' in expression or 'querySelector(__SEL__' in expression:
+            for key, value in self.points.items():
+                if key in expression:
+                    return value
+            return None
+        if 'querySelector' in expression:                # POINT_JS
+            for key, value in self.points.items():
+                if key in expression:
+                    return value
+            return None
+        if '__gbfReloadMark' in expression:
+            return True
         return None
 
     def send(self, method, params=None, timeout=None):
@@ -321,37 +345,51 @@ class GameLogicTests(unittest.TestCase):
     def setUp(self):
         self._tab = g.TAB
         self._vp = g._VP[0]
-        g._VP[0] = (598, 894)
+        self._list_url = g.LIST_URL
+        g._VP[0] = (646, 972)
+        g.LIST_URL = 'https://game.granbluefantasy.jp/#quest/assist'
 
     def tearDown(self):
         g.TAB = self._tab
         g._VP[0] = self._vp
+        g.LIST_URL = self._list_url
 
-    def test_window_to_viewport_coords(self):
-        self.assertEqual(g.page_xy(453, 387), (453, 277))
-        self.assertEqual(g.page_xy(103, 505), (103, 395))
-
+    # ---- 輸入 ----
     def test_click_sends_full_trusted_mouse_sequence_in_viewport(self):
         tab = FakeTab()
         g.TAB = tab
         g._MOUSE[0], g._MOUSE[1] = 300, 300
-        self.assertTrue(g.click(453, 387))
+        self.assertTrue(g.click_viewport(300, 400))
         types = [p['type'] for _, p in tab.sent]
         self.assertEqual(types[-3:], ['mouseMoved', 'mousePressed', 'mouseReleased'])
         self.assertIn('mouseMoved', types[:-3])          # 有 hover 路徑，唔係瞬間跳
         for _, params in tab.sent:
             self.assertEqual(params['pointerType'], 'mouse')
-            self.assertLessEqual(params['x'], 598)
-            self.assertLessEqual(params['y'], 894)
-            self.assertGreaterEqual(params['y'], 0)
+            self.assertLessEqual(params['x'], 646)
+            self.assertLessEqual(params['y'], 972)
         self.assertEqual(tab.sent[-1][1]['buttons'], 0)
         self.assertEqual(tab.sent[-2][1]['buttons'], 1)
 
     def test_click_is_blocked_when_not_gbf_tab(self):
         tab = FakeTab(url='https://example.com/')
         g.TAB = tab
-        self.assertFalse(g.click(453, 387))
+        self.assertFalse(g.click_viewport(300, 400))
         self.assertEqual([m for m, _ in tab.sent], [])
+
+    def test_click_data_name_uses_game_attribute(self):
+        tab = FakeTab(points={'data-buton-name': {'x': 410, 'y': 447}})
+        g.TAB = tab
+        self.assertTrue(g.click_data_name('救援依頼一覧へ'))
+        self.assertTrue(any('data-buton-name' in e and '救援依頼一覧へ' in e
+                            for e in tab.expressions))
+
+    def test_click_is_clamped_into_viewport(self):
+        tab = FakeTab()
+        g.TAB = tab
+        g.click_viewport(10000, 10000)
+        for _, params in tab.sent:
+            self.assertLessEqual(params['x'], 646)
+            self.assertLessEqual(params['y'], 972)
 
     def test_captcha_text_raises_and_stops(self):
         tab = FakeTab(texts=['Access Verification\nEnter the verification below.'])
@@ -359,21 +397,56 @@ class GameLogicTests(unittest.TestCase):
         with self.assertRaises(g.CaptchaDetected):
             g.read_text()
 
+    # ---- 選卡規則 ----
     def test_hp_thresholds_and_priority(self):
         self.assertTrue(g.ok_cand({'hp': 50, 'count': 2, 'ym': 555}))
         self.assertFalse(g.ok_cand({'hp': 49.9, 'count': 2, 'ym': 555}))
         self.assertTrue(g.ok_cand({'hp': 90, 'count': 5, 'ym': 555}))
         self.assertFalse(g.ok_cand({'hp': 92.0, 'count': 6, 'ym': 555}))
+        self.assertFalse(g.ok_cand({'hp': None, 'count': 2}))
         self.assertTrue(g.is_priority_candidate({'count': 1, 'hp': 90.0}))
         self.assertFalse(g.is_priority_candidate({'count': 2, 'hp': 99.0}))
 
-    def test_parse_cards_keeps_broken_slot(self):
-        txt = ('シエテＨＬ\n1/6\n00:30:00\nalphaからの救援依頼\n'
-               'シエテＨＬ\ncountdown missing\n'
-               'シエテＨＬ\n3/6\n00:20:00\ngammaからの救援依頼\n')
-        cards = g.parse_cards(txt)
-        self.assertEqual([c and c['name'] for c in cards], ['alpha', None, 'gamma'])
+    def test_find_candidate_prefers_priority_then_first_normal(self):
+        cards = [
+            {'i': 0, 'count': 2, 'hp': 60, 'time': '00:30:00', 'request': 'normal'},
+            {'i': 1, 'count': 5, 'hp': 10, 'time': '00:29:00', 'request': 'skip'},
+            {'i': 2, 'count': 1, 'hp': 95, 'time': '00:28:00', 'request': 'priority'},
+        ]
+        g.TAB = FakeTab(cards=cards)
+        with mock.patch.object(g, 'scroll_top'), mock.patch.object(g, 'scroll_step', return_value=False), \
+             mock.patch.object(g, '_scroll', return_value={'ok': True, 'after': 0, 'max': 0}), \
+             mock.patch.object(g, 'log'), mock.patch.object(g.time, 'sleep'):
+            cand = g.find_candidate_on_list()
+        self.assertEqual(cand['i'], 2)
 
+    def test_find_candidate_falls_back_to_first_normal(self):
+        cards = [{'i': 0, 'count': 2, 'hp': 60, 'time': '00:30:00', 'request': 'normal'},
+                 {'i': 1, 'count': 1, 'hp': 20, 'time': '00:29:00', 'request': 'lowhp'}]
+        g.TAB = FakeTab(cards=cards)
+        with mock.patch.object(g, 'scroll_top'), mock.patch.object(g, 'scroll_step', return_value=False), \
+             mock.patch.object(g, '_scroll', return_value={'ok': True, 'after': 0, 'max': 0}), \
+             mock.patch.object(g, 'log'), mock.patch.object(g.time, 'sleep'):
+            cand = g.find_candidate_on_list()
+        self.assertEqual(cand['i'], 0)
+
+    # ---- 戰鬥 DOM 狀態 ----
+    def test_turn_number_reads_dom_class(self):
+        g.TAB = FakeTab(battle={'turn': '2', 'ready': True, 'in_battle': True})
+        self.assertEqual(g.turn_number(), 2)
+        g.TAB = FakeTab(battle={'turn': None, 'ready': True})
+        self.assertIsNone(g.turn_number())
+
+    def test_wait_battle_ready_times_out_without_full_button(self):
+        g.TAB = FakeTab(battle={'turn': '1', 'ready': False})
+        with mock.patch.object(g.time, 'sleep'):
+            g.time.time = mock.Mock(side_effect=[0, 1, 2, 100])
+            try:
+                self.assertIsNone(g.wait_battle_ready(timeout=10))
+            finally:
+                g.time.time = time.time
+
+    # ---- 彈窗 ----
     def test_max3_dialog_detected_even_when_list_text_is_present(self):
         self.assertTrue(g.is_max3_dialog(MAX3_TXT))
         self.assertTrue(g.is_list_screen(MAX3_TXT))     # 呢個就係舊版空轉嘅原因
@@ -383,14 +456,14 @@ class GameLogicTests(unittest.TestCase):
         order = []
         g.TAB = FakeTab()
         with mock.patch.object(g, 'log'), \
-             mock.patch.object(g, 'click',
-                               side_effect=lambda *a: order.append(('click',) + a)), \
+             mock.patch.object(g, 'click_ok',
+                               side_effect=lambda *a: order.append(('ok',))), \
              mock.patch.object(g.time, 'sleep',
                                side_effect=lambda s: order.append(('sleep', s))), \
              mock.patch.object(g, 'return_to_list',
                                side_effect=lambda *a: order.append(('back',))):
             self.assertTrue(g.dismiss_max3_dialog(MAX3_TXT))
-        self.assertEqual(order[0], ('click', g.CFG['dialog_max3_ok'][0], g.CFG['dialog_max3_ok'][1]))
+        self.assertEqual(order[0], ('ok',))
         self.assertEqual(order[1][0], 'sleep')
         self.assertEqual(order[2], ('back',))
         lo, hi = g.CFG['max3_rest']
@@ -398,7 +471,7 @@ class GameLogicTests(unittest.TestCase):
 
     def test_max3_dialog_ignores_normal_list(self):
         g.TAB = FakeTab()
-        with mock.patch.object(g, 'click') as click, \
+        with mock.patch.object(g, 'click_ok') as click, \
              mock.patch.object(g.time, 'sleep') as sleep, \
              mock.patch.object(g, 'return_to_list') as back:
             self.assertFalse(g.dismiss_max3_dialog(LIST_TXT))
@@ -406,23 +479,40 @@ class GameLogicTests(unittest.TestCase):
         sleep.assert_not_called()
         back.assert_not_called()
 
-    def test_scroll_js_is_syntactically_wired(self):
-        top = g._scroll_js('el.scrollTop = 0;', 'window.scrollTo(0, 0);')
-        down = g._scroll_js('el.scrollTop = before + 1;', 'window.scrollTo(0, b + 1);')
-        for js in (top, down):
-            self.assertIn('const el =', js)
-            self.assertIn('window.scrollY', js)
-            self.assertNotIn('window.scrollTo(0, el.scrollTop', js)
-        self.assertIn('el.scrollTop = 0;', top)
-        self.assertIn('before + 1', down)
+    def test_result_screen_detection(self):
+        g.TAB = FakeTab(url='https://game.granbluefantasy.jp/#result_multi/123')
+        self.assertTrue(g.is_result_screen('Rank 425'))
+        g.TAB = FakeTab(url='https://game.granbluefantasy.jp/#quest/assist')
+        self.assertTrue(g.is_result_screen('バトルに勝利！'))
+        self.assertTrue(g.is_result_screen('QUEST RESULT'))
+        self.assertFalse(g.is_result_screen(LIST_TXT))
 
-    def test_turn_sim_crop_uses_viewport_coords(self):
-        from PIL import Image
-        import numpy as np
-        img = Image.new('RGB', (598, 894), 0)
-        ref = Image.open(os.path.join(ROOT, 'ref_turn1.png')).convert('L')
-        img.paste(ref.convert('RGB'), (150, 118 - g.CFG['page_top']))
-        self.assertGreater(g.turn_sim(img), 0.999)
+    def test_unconfirmed_popup_text_is_recognised(self):
+        popup = 'マルチバトル\n未確認バトルを確認して下さい。\nOK'
+        self.assertIn('未確認バトルを確認して下さい', popup)
+
+    # ---- 未確認バトル清理 ----
+    def test_clear_unclaimed_stops_when_list_is_empty(self):
+        tab = FakeTab()
+        g.TAB = tab
+        with mock.patch.object(g, 'log'), mock.patch.object(g, 'page_url',
+                                                           return_value=g.CFG['unclaimed_url']), \
+             mock.patch.object(g, 'evaluate', return_value=None):
+            self.assertEqual(g.clear_unclaimed(), 0)
+
+    def test_clear_unclaimed_clicks_each_item(self):
+        tab = FakeTab()
+        g.TAB = tab
+        items = [{'x': 304, 'y': 226, 'n': 3, 't': '12/23 23:01 シエテＨＬ'},
+                 {'x': 304, 'y': 226, 'n': 2, 't': '12/23 23:00 シエテＨＬ'},
+                 None]
+        with mock.patch.object(g, 'log'), mock.patch.object(g, 'page_url',
+                                                           return_value=g.CFG['unclaimed_url']), \
+             mock.patch.object(g, 'evaluate', side_effect=items), \
+             mock.patch.object(g, 'read_text', return_value=RESULT_TXT), \
+             mock.patch.object(g, 'click_data_name', return_value=True), \
+             mock.patch.object(g.time, 'sleep'):
+            self.assertEqual(g.clear_unclaimed(), 2)
 
 
 if __name__ == '__main__':

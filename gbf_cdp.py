@@ -6,14 +6,14 @@
 做法：
 - 輸入：CDP `Input.dispatchMouseEvent`（頁面收到嘅係 isTrusted 真事件，
   但**唔會郁你部機嘅實體游標**、唔需要前景窗）
-- 讀文字／座標：`Runtime.evaluate` 讀 `innerText` 同 `getBoundingClientRect()`
-  （快過 PowerShell UIA 好多；而且唔會 `Runtime.enable`，避開經典 CDP 偵測）
-- 睇畫面：`Page.captureScreenshot`（唔用 ImageGrab 影屏幕）
-- 更新頁面：`Page.reload`；返列表：`Page.navigate`（舊版係撳 F5／書籤「本」）
+- 讀遊戲狀態：`Runtime.evaluate` 直接讀 DOM
+  （救援一覧每張卡嘅 HP%、人數、倒數、位置全部係 DOM 元素，唔使靠睇圖估）
+- 睇戰鬥畫面：`Page.captureScreenshot`（TURN 模板比對用）
+- 更新頁面：`Page.reload`；返列表：`Page.navigate`
 
-座標系：CFG 沿用 gbf-auto 校好嘅「視窗相對」座標，
-送出前減 `CFG['page_top']` 轉做網頁 viewport 座標。
-Chrome 視窗同頁面尺寸變過就要重新校（`--dry` 會印晒出嚟）。
+座標系：**viewport CSS px**（同 `Input.dispatchMouseEvent` 一致）。
+列表頁所有掣都用 DOM selector／文字定位，唔靠座標；
+戰鬥畫面係 canvas，得少數座標常數要校（`CFG` 有註明）。
 
 停止：console Ctrl+C。
 """
@@ -36,45 +36,54 @@ import cdp
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOG_FILE = os.path.join(HERE, 'gbf_cdp.log')
 PORT_FILE = os.path.join(HERE, '.debug_port')
-REF = np.asarray(Image.open(os.path.join(HERE, 'ref_turn1.png')).convert('L'), dtype=float).ravel()
+_REF_IMG = Image.open(os.path.join(HERE, 'ref_turn1.png')).convert('L')
+REF = np.asarray(_REF_IMG, dtype=float).ravel()
 REF_NORM = (REF - REF.mean()) / (REF.std() + 1e-6)
+REF_SHAPE = _REF_IMG.size      # ref_turn1.png 嘅 (w, h)
 
-# ===================== 可調設定（沿用 gbf-auto 校好嘅數） =====================
+# ===================== 可調設定 =====================
 CFG = {
     'raid': 'シエテＨＬ',
     'url_marker': 'granbluefantasy',
     'title_markers': ('グランブルー', 'Granblue Fantasy', 'Granblue'),
-    # (人數上限, 最低 HP%)；人數越少越可以接受低血線
-    'hp_thresholds': ((2, 50), (4, 70), (99, 90)),
+
+    # ---- 救援一覧（全部 DOM 定位，唔靠座標）----
+    'card_sel': 'div.btn-multi-raid',
+    'gauge_sel': '.prt-raid-gauge',
+    'refresh_sel': '.btn-search-refresh',
+    'preset_sel': '.btn-search-switch.slot4',     # 設定4 = シエテＨＬ
+    'list_scroll_max': 8,                          # 最多捲幾次搵候選
+    'list_scroll_ratio': 0.85,
+    'hp_thresholds': ((2, 50), (4, 70), (99, 90)),  # (人數上限, 最低 HP%)
+
+    # ---- 戰鬥／彈窗（canvas，viewport CSS px；有 DOM 文字嘅會優先用文字撳）----
+    'full_attack': (124, 415),        # 戰鬥：FULL 掣座標（實測）；有 .btn-auto 時優先 DOM
+    'full_attack_sel': '.btn-auto',
+    'ok_sel': '.btn-usual-ok',        # GBF 標準 OK 掣
+    'close_sel': '.btn-usual-close',  # GBF 標準 閉じる 掣
+    'party_confirm': (413, 756),      # サポーター畫面 OK
+    'party_change_ok': (410, 548),    # パーティ編成変更 confirm OK
+    'victory_ok': (302, 472),         # バトルに勝利 OK
+    'exp_ok': (300, 617),             # 獲得経験値 OK
+    'mission_close': (297, 658),      # ミッション達成 閉じる
+    'treasure_close': (158, 589),     # トレジャーアビリティ 閉じる
+    'turn_crop': (150, 2, 218, 24),   # TURN1 模板位置（viewport CSS，實測）
+    'turn_ready_sim': 0.95,
+    'turn_changed_sim': 0.85,
+
+    # ---- 節奏 ----
+    'battle_turn_wait': 90.0,         # 撳 FULL 之後等幾秒（full-auto 出招實測要 ~15s）
     'unknown_screen_limit': 15,
     'captcha_markers': ('access verification', 'enter the verification below',
                         'enter verification here', 'captcha'),
-    'full_idle_refresh': 5.0,        # reload 後幾秒冇轉畫面就當發呆／技能停住 -> 再 reload
-    'first_full_wait': (3.5, 5.0),   # 入場 boss 動畫 reload 後，第一次撳 FULL 前等 UI 載入
-    'turn_ready_sim': 0.95,          # TURN1 入場門檻（改版面／縮放要重新校）
-    'turn_changed_sim': 0.85,        # 低過呢個值就當唔係 TURN 畫面
-    'page_top': 110,                 # 視窗頂到網頁內容嘅 offset（視窗座標 -> viewport 座標）
-    'hp_bar_offset': 8,              # 倒數文字 top - HP 條中心（px）
-    'hp_min_y': 0,                   # 掃 HP 條時最低 y（viewport 座標）
-    'list_scroll_max': 8,
-    'list_scroll_ratio': 0.85,       # 每次向下捲幾多個 container 高度
-    'list_refresh': (453, 387),      # list reload button centre
-    'preset4': (432, 445),           # 救援検索：設定4（シエテＨＬ）
-    'ended_ok': (273, 615),          # ended-raid dialog OK
-    'candidate_hp_x': 300,           # 候選卡：HP 條中段嘅 x
-    'dialog_limit_ok': (277, 620),   # 揀卡後「参戦人数上限」OK
-    'party_confirm': (372, 800),     # 編成畫面：OK
-    'party_change_ok': (369, 613),   # パーティ編成変更 confirm OK
-    'dialog_max3_ok': (272, 615),    # 「最大3つ」OK
-    'max3_rest': (175.0, 200.0),     # 見到「最大3つ」上限提示後休息幾秒先再做
-    'dialog_limit_dismiss': (272, 615),  # 一般「参戦人数上限」彈窗
-    'victory_ok': (272, 545),        # バトルに勝利 OK
-    'exp_ok': (270, 675),            # 獲得経験値 OK
-    'mission_close': (267, 712),     # ミッション達成 閉じる
-    'treasure_close': (142, 650),    # トレジャーアビリティ 閉じる
-    'full_attack': (103, 505),       # バトル：FULL
-    'list_wait': 20.0,               # 返列表後等幾秒 confirm 列表頁
-    'tab_rebind_wait': 3.0,          # GBF 分頁唔見／連線斷咗之後等幾耐再試
+    'list_wait': 20.0,
+    'tab_rebind_wait': 3.0,
+    'max3_rest': (175.0, 200.0),      # 「最大3つ」上限提示後休息幾秒
+    # 未確認バトル：遊戲寫明 5 件以上就唔准入 multi battle。
+    # 入完 raid 打過之後走人，raid 之後結束就會變「未確認」，所以要定期清。
+    'unclaimed_url': 'https://game.granbluefantasy.jp/#quest/assist/unclaimed',
+    'unclaimed_every': 2,             # 每打幾多場清一次未確認バトル
+    'unclaimed_max': 20,              # 一次最多清幾多件
 }
 
 try:
@@ -195,7 +204,7 @@ def is_gbf_page():
     return any(m in title for m in CFG['title_markers'])
 
 
-# ===================== 畫面：文字／座標／截圖 =====================
+# ===================== 畫面：文字／截圖 =====================
 def captcha_present(txt):
     t = (txt or '').lower()
     return any(m in t for m in CFG['captcha_markers'])
@@ -211,46 +220,10 @@ def handle_captcha_stop():
 
 
 def read_text():
-    txt = evaluate('document.body ? document.body.innerText : ""')
-    txt = txt or ''
+    txt = evaluate('document.body ? document.body.innerText : ""') or ''
     if captcha_present(txt):
         raise CaptchaDetected('Access Verification')
     return txt
-
-
-LAYOUT_JS = """
-(() => {
-  const re = /^\\d{2}:\\d{2}:\\d{2}$/;
-  const out = [];
-  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-  let node;
-  while ((node = walker.nextNode())) {
-    const t = (node.nodeValue || '').trim();
-    if (!re.test(t)) continue;
-    const el = node.parentElement;
-    if (!el) continue;
-    const r = el.getBoundingClientRect();
-    if (r.width <= 0 || r.height <= 0) continue;
-    out.push([Math.round(r.top), t]);
-  }
-  return out;
-})()
-""".strip()
-
-
-def read_layout():
-    """每個倒數時間嘅 viewport-y；HP 條大約喺 countdown top - hp_bar_offset 上面。"""
-    rows = evaluate(LAYOUT_JS)
-    if not rows:
-        return []
-    parsed = []
-    for row in rows:
-        try:
-            parsed.append((int(row[0]), str(row[1]).strip()))
-        except (TypeError, ValueError, IndexError):
-            continue
-    parsed.sort()
-    return parsed
 
 
 VIEWPORT_JS = "({x: window.scrollX, y: window.scrollY, w: window.innerWidth, h: window.innerHeight})"
@@ -287,19 +260,92 @@ def screenshot():
 
 
 def turn_sim(img):
-    """同 gbf-auto 一樣嘅模板比對；y 由「視窗座標」轉做 viewport 座標。"""
-    crop = (150, 118 - CFG['page_top'], 235, 150 - CFG['page_top'])
-    c = np.asarray(img.crop(crop).convert('L'), dtype=float).ravel()
+    """TURN1 模板比對；crop 用 viewport CSS 座標（會 resize 到模板大細）。"""
+    crop = img.crop(CFG['turn_crop']).convert('L')
+    if crop.size != REF_SHAPE:
+        crop = crop.resize(REF_SHAPE)
+    c = np.asarray(crop, dtype=float).ravel()
     a = (c - c.mean()) / (c.std() + 1e-6)
     return float((a * REF_NORM).mean())
 
 
+# 戰鬥畫面狀態：全部由 DOM 讀，唔靠睇圖
+# - #js-turn-num-count 入面嘅 num-infoN 就係而家第幾回合（實測 TURN1 -> num-info1，TURN2 -> num-info2）
+# - .btn-auto 出現 = 戰鬥畫面已經收到指令（可以撳 FULL）
+BATTLE_JS = """
+(() => {
+  const q = s => document.querySelector(s);
+  const digits = Array.prototype.map.call(
+      document.querySelectorAll('#js-turn-num-count > div'), function (e) {
+        const m = /num-info(\\d)/.exec(e.className || '');
+        return m ? m[1] : '';
+      }).join('');
+  const btn = q(__AUTO_SEL__);
+  let ready = false;
+  if (btn) {
+    const st = getComputedStyle(btn);
+    ready = st.display !== 'none' && st.visibility !== 'hidden';
+  }
+  return {
+    turn: digits || null,
+    ready: ready,
+    boss_hp: (q('.txt-gauge-value') || {}).textContent || null,
+    in_battle: !!(q('.cnt-raid') || q('.prt-command')),
+  };
+})()
+""".strip()
+
+
+def battle_state():
+    try:
+        return evaluate(BATTLE_JS.replace('__AUTO_SEL__', _jstr(CFG['full_attack_sel']))) or {}
+    except Exception as e:
+        log('讀戰鬥狀態失敗', repr(e))
+        return {}
+
+
+def turn_number(state=None):
+    """而家幾多回合（讀 DOM）；讀唔到回 None。"""
+    st = state if state is not None else battle_state()
+    try:
+        return int(st.get('turn'))
+    except (TypeError, ValueError):
+        return None
+
+
+def wait_battle_ready(timeout=45.0):
+    """等戰鬥畫面出到 FULL 掣（＝指令輸入得），順便拎回合數。"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        st = battle_state()
+        if st.get('ready') and turn_number(st) is not None:
+            return st
+        time.sleep(0.5)
+    return None
+
+
+def reload_and_wait_battle(timeout=45.0):
+    """reload 之後要等**新 document** 真係載入咗，否則會撳落舊 DOM（撳唔到 FULL）。
+
+    做法：reload 前種一個 window 變數，reload 後見到佢消失就代表新 document 已經到。
+    """
+    try:
+        evaluate('window.__gbfReloadMark = 1')
+    except Exception:
+        pass
+    reload('battle reset')
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        time.sleep(0.4)
+        try:
+            if evaluate('window.__gbfReloadMark === undefined') is True:
+                break
+        except Exception:
+            pass
+    return wait_battle_ready(timeout)
+
+
 # ===================== 輸入（CDP，唔郁實體游標） =====================
-def page_xy(x, y):
-    """CFG 嘅視窗相對座標 -> viewport 座標。"""
-    return x, y - CFG['page_top']
-
-
 def _dispatch(mouse_type, x, y, buttons, button='none', click_count=0):
     TAB.send('Input.dispatchMouseEvent', {
         'type': mouse_type,
@@ -336,7 +382,7 @@ def mouse_move(tx, ty):
 
 
 def click_viewport(tx, ty, jit=4):
-    """viewport 座標 click 一下。唔需要 foreground，唔會搶你游標。"""
+    """viewport CSS 座標 click 一下。唔需要 foreground，唔會搶你游標。"""
     if not is_gbf_page():
         log('！而家唔係 GBF 分頁 -> 唔撳')
         return False
@@ -357,41 +403,92 @@ def click_viewport(tx, ty, jit=4):
     return True
 
 
-def click(x, y, jit=4):
-    """CFG 座標（視窗相對）click 一下。"""
-    tx, ty = page_xy(x, y)
-    return click_viewport(tx, ty, jit)
-
-
-FIND_TEXT_JS = """
+FIND_JS = """
 (() => {
-  const want = %s;
+  const want = __WANT__;
   const nodes = document.querySelectorAll('a,button,input,div,span,li,p,label');
   let best = null, bestArea = Infinity;
   for (const el of nodes) {
     if ((el.textContent || '').trim() !== want) continue;
     const r = el.getBoundingClientRect();
     if (r.width <= 1 || r.height <= 1) continue;
+    if (r.bottom < 0 || r.top > window.innerHeight) continue;
     const area = r.width * r.height;
     if (area < bestArea) { bestArea = area; best = r; }
   }
   if (!best) return null;
-  return {x: best.left + best.width / 2, y: best.top + best.height / 2};
+  return {x: Math.round(best.left + best.width / 2), y: Math.round(best.top + best.height / 2)};
+})()
+""".strip()
+
+POINT_JS = """
+(() => {
+  const el = document.querySelector(__SEL__);
+  if (!el) return null;
+  const r = el.getBoundingClientRect();
+  if (r.width < 2 || r.height < 2) return null;
+  if (r.bottom < 0 || r.top > window.innerHeight) return null;
+  return {x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2)};
 })()
 """.strip()
 
 
-def click_text(name):
-    """用文字搵按鈕，再用真 CDP click 撳落去（唔用 element.click()，避免 isTrusted=false）。"""
+def click_text(name, jit=2):
+    """用文字搵掣，再用真 CDP click 撳（唔用 element.click()，避免 isTrusted=false）。"""
     try:
-        rect = evaluate(FIND_TEXT_JS % json.dumps(name))
+        point = evaluate(FIND_JS.replace('__WANT__', _jstr(name)))
     except Exception as e:
         log('click_text 搵唔到', name, repr(e))
         return False
-    if not rect:
+    if not point:
         log('click_text：畫面冇「%s」' % name)
         return False
-    return click_viewport(int(round(rect['x'])), int(round(rect['y'])), jit=2)
+    return click_viewport(int(point['x']), int(point['y']), jit)
+
+
+def click_sel(selector, jit=3):
+    """用 CSS selector 搵掣再撳（唔靠座標）。"""
+    point = evaluate(POINT_JS.replace('__SEL__', _jstr(selector)))
+    if not point:
+        log('click_sel：搵唔到 %s' % selector)
+        return False
+    return click_viewport(int(point['x']), int(point['y']), jit)
+
+
+def click_data_name(name, jit=3):
+    """GBF 啲圖像掣冇文字，但有 `data-buton-name`（遊戲自己嘅拼法）屬性 —— 最可靠。"""
+    return click_sel('[data-buton-name="%s"]' % name, jit)
+
+
+def click_ok(fallback=None):
+    """彈窗 OK：文字『OK』-> GBF 標準 .btn-usual-ok -> 座標。"""
+    if click_text('OK'):
+        return True
+    if click_sel(CFG['ok_sel'], jit=2):
+        return True
+    if fallback:
+        log('冇 OK 元素 -> 用座標', fallback)
+        return click_viewport(*fallback)
+    return False
+
+
+def click_close(fallback=None):
+    """彈窗「閉じる」：文字 -> 標準 class -> 座標。"""
+    if click_text('閉じる'):
+        return True
+    if click_sel(CFG['close_sel'], jit=2):
+        return True
+    if fallback:
+        log('冇 閉じる 元素 -> 用座標', fallback)
+        return click_viewport(*fallback)
+    return False
+
+
+def click_full():
+    """戰鬥畫面的 FULL（自動攻擊）：有 DOM 掣就用，冇先落座標。"""
+    if click_sel(CFG['full_attack_sel'], jit=3):
+        return True
+    return click_viewport(*CFG['full_attack'])
 
 
 def reload(tag='reload'):
@@ -401,56 +498,166 @@ def reload(tag='reload'):
     return True
 
 
-SCROLL_FIND_JS = """
+# ===================== 救援一覧：DOM 讀取／捲動 =====================
+CARDS_JS = """
 (() => {
-  let best = null, bestScore = 0;
-  for (const el of document.querySelectorAll('div,section,main,ul,ol,article')) {
-    const score = el.scrollHeight - el.clientHeight;
-    if (el.clientHeight < 200 || score <= bestScore) continue;
-    const style = getComputedStyle(el);
-    if (style.overflowY !== 'auto' && style.overflowY !== 'scroll') continue;
-    bestScore = score;
-    best = el;
+  const RAID = __RAID__;
+  const out = [];
+  const cards = document.querySelectorAll(__CARD_SEL__);
+  for (let i = 0; i < cards.length; i++) {
+    const c = cards[i], r = c.getBoundingClientRect();
+    if (r.width < 40 || r.height < 30) continue;
+    const q = (s) => { const e = c.querySelector(s); return e ? (e.textContent || '').trim() : ''; };
+    const name = q('.txt-raid-name');
+    if (RAID && name.indexOf(RAID) < 0) continue;
+    let hp = null;
+    const g = c.querySelector('.prt-raid-gauge-inner');
+    if (g) { const m = /([0-9.]+)%/.exec(g.style.width || ''); if (m) hp = parseFloat(m[1]); }
+    let count = null;
+    const m2 = /([1-9])\\/6/.exec(q('.prt-flees-in'));
+    if (m2) count = parseInt(m2[1], 10);
+    out.push({i: i, name: name, count: count, hp: hp,
+              time: q('.prt-remaining-time'), request: q('.txt-request'),
+              top: Math.round(r.top), bottom: Math.round(r.bottom)});
   }
-  return best;
+  return out;
+})()
+""".strip()
+
+SCROLL_JS = """
+(() => {
+  const cards = document.querySelectorAll(__CARD_SEL__);
+  const first = cards[0];
+  let box = first ? first.parentElement : null;
+  while (box && box !== document.documentElement) {
+    const st = getComputedStyle(box);
+    if ((st.overflowY === 'auto' || st.overflowY === 'scroll')
+        && box.scrollHeight - box.clientHeight > 5) break;
+    box = box.parentElement;
+  }
+  if (!box || box === document.documentElement) return {ok: false, reason: 'no scroll box'};
+  const before = box.scrollTop;
+  __ACTION__
+  return {ok: true, before: Math.round(before), after: Math.round(box.scrollTop),
+          max: box.scrollHeight - box.clientHeight};
+})()
+""".strip()
+
+CARD_POINT_JS = """
+(() => {
+  const cards = document.querySelectorAll(__CARD_SEL__);
+  const c = cards[__I__];
+  if (!c) return null;
+  c.scrollIntoView({block: 'center'});
+  const g = c.querySelector(__GAUGE__) || c;
+  const r = g.getBoundingClientRect();
+  if (r.bottom < 4 || r.top > window.innerHeight - 4) return null;
+  return {x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2)};
 })()
 """.strip()
 
 
-def _scroll_js(body_el, body_window):
-    """body_el：用 `el` 同 `before` 兩個變數；body_window：搵唔到 container 時嘅 fallback。"""
-    return ('(() => { const el = %s;'
-            ' if (!el) { const b = window.scrollY; %s '
-            'return {ok: false, before: b, after: window.scrollY}; }'
-            ' const before = el.scrollTop; %s'
-            ' return {ok: true, before: before, after: el.scrollTop,'
-            ' max: el.scrollHeight - el.clientHeight}; })()'
-            ) % (SCROLL_FIND_JS, body_window, body_el)
+def _js(template, **kw):
+    out = template
+    for key, value in kw.items():
+        out = out.replace('__%s__' % key.upper(), json.dumps(value, ensure_ascii=False))
+    return out
+
+
+def _jstr(value):
+    """放個 Python 字串入 JS 表達式（保留日文，方便睇 log）。"""
+    return json.dumps(value, ensure_ascii=False)
+
+
+def list_cards():
+    return evaluate(_js(CARDS_JS, raid=CFG['raid'], card_sel=CFG['card_sel'])) or []
+
+
+def _scroll(action):
+    # action 係 JS 語句，唔可以 json 編碼（唔係的話會變成一條無作用嘅字串）
+    js = SCROLL_JS.replace('__CARD_SEL__', _jstr(CFG['card_sel'])).replace('__ACTION__', action)
+    try:
+        return evaluate(js) or {}
+    except Exception as e:
+        log('scroll 失敗', repr(e))
+        return {}
 
 
 def scroll_top():
-    try:
-        evaluate(_scroll_js('el.scrollTop = 0;', 'window.scrollTo(0, 0);'))
-        return True
-    except Exception as e:
-        log('scroll_top 失敗', repr(e))
-        return False
+    return _scroll('box.scrollTop = 0;')
 
 
-def scroll_down():
+def scroll_bottom():
+    return _scroll('box.scrollTop = box.scrollHeight;')
+
+
+def scroll_step():
     """向下捲一版；回傳 scrollTop 有冇變。"""
-    ratio = CFG['list_scroll_ratio']
-    try:
-        result = evaluate(_scroll_js(
-            'el.scrollTop = before + Math.round(el.clientHeight * %s);' % ratio,
-            'window.scrollTo(0, b + Math.round(window.innerHeight * %s));' % ratio))
-    except Exception as e:
-        log('scroll_down 失敗', repr(e))
+    r = _scroll('box.scrollTop = before + Math.round(box.clientHeight * %s);' % CFG['list_scroll_ratio'])
+    return bool(r.get('ok')) and r.get('before') != r.get('after')
+
+
+def click_card(index):
+    """把卡片捲到畫面中再撳（回 True 代表撳到）。"""
+    point = evaluate(_js(CARD_POINT_JS, card_sel=CFG['card_sel'], gauge=CFG['gauge_sel'], i=index))
+    if not point:
+        log('卡片 %d 撳唔到（捲唔到入畫面？）' % index)
         return False
-    return bool(result) and result.get('before') != result.get('after')
+    return click_viewport(int(point['x']), int(point['y']))
 
 
-# ===================== 遊戲邏輯（同 gbf-auto 一致） =====================
+def ok_cand(v):
+    hp, count = v.get('hp'), v.get('count')
+    if hp is None or count is None:
+        return False
+    if count <= 0 or count >= 6:          # 0 或 6/6 滿員都唔撳
+        return False
+    for max_n, min_hp in CFG['hp_thresholds']:
+        if count <= max_n:
+            return hp >= min_hp
+    return hp >= CFG['hp_thresholds'][-1][1]
+
+
+def is_priority_candidate(v):
+    """1/6 且 HP >= 90% 優先；冇先至用 ok_cand 原規則。"""
+    return v['count'] == 1 and v['hp'] is not None and v['hp'] >= 90
+
+
+def find_candidate_on_list(max_scrolls=None):
+    """由頂掃到底：先揀任何 1/6 HP90+；冇就返第一個符合原規則嘅候選。"""
+    if max_scrolls is None:
+        max_scrolls = CFG['list_scroll_max']
+    scroll_top()
+    time.sleep(rnd(0.2, 0.4))
+    first_normal = None
+    last_sig = None
+    for step in range(max_scrolls + 1):
+        cards = list_cards()
+        log('view' if step == 0 else 'view(scroll%d)' % step,
+            [(c['i'], c['count'], c['hp'], c['request']) for c in cards])
+        eligible = [c for c in cards if ok_cand(c)]
+        priority = next((c for c in eligible if is_priority_candidate(c)), None)
+        if priority:
+            return priority
+        if first_normal is None and eligible:
+            first_normal = eligible[0]
+        sig = [(c['i'], c['time'], c['request']) for c in cards]
+        if sig == last_sig:          # 捲完都冇新卡 -> 已經到底，唔使再捲
+            break
+        last_sig = sig
+        if step >= max_scrolls:
+            break
+        if not scroll_step():
+            # 捲唔到（可能已經到底）：再確認一次係咪真係到底
+            before = _scroll('') or {}
+            if not before.get('ok') or before.get('after') == before.get('max'):
+                break
+            scroll_bottom()
+        time.sleep(rnd(0.35, 0.6))
+    return first_normal
+
+
+# ===================== 彈窗／返回 =====================
 def is_list_screen(txt):
     return all(s in txt for s in ('救援依頼一覧', '新着マルチ', '救援検索'))
 
@@ -465,7 +672,7 @@ def dismiss_ended_dialog(txt):
     if '終了しているマルチバトル' not in txt:
         return False
     log('ended-raid dialog -> OK, 返去更新列表')
-    click(*CFG['ended_ok'])
+    click_ok()
     time.sleep(rnd(0.4, 0.9))
     return True
 
@@ -476,147 +683,121 @@ def dismiss_max3_dialog(txt):
         return False
     rest = rnd(*CFG['max3_rest'])
     log('max3 dialog -> OK, rest %.0fs' % rest)
-    click(*CFG['dialog_max3_ok'])
+    click_ok()
     time.sleep(rest)
     return_to_list()
     return True
 
 
-def parse_cards(txt):
-    out = []
-    for p in txt.split(CFG['raid'])[1:]:
-        m = re.search(r'(\d)/6[\s\S]*?(\d{2}:\d{2}:\d{2})[\s\S]*?([^\n\r]+?)からの救援依頼', p)
-        if m:
-            name = m.group(3).replace('\ufffc', '').strip()
-            out.append({'count': int(m.group(1)), 'time': m.group(2), 'name': name})
-        else:
-            out.append(None)
-    return out
+RESULT_MARKERS = ('QUEST RESULT', '獲得経験値', '獲得アイテム', 'バトルに勝利', '未確認バトルへ')
 
 
-def hp_bands(img):
-    """回傳所有似 HP 條嘅 (center_y, hp%)，y 係 viewport 座標。"""
-    arr = np.asarray(img.convert('RGB'))
-    xa = arr[:, 232:352, :].astype(np.int32)
-    r, g, b = xa[:, :, 0], xa[:, :, 1], xa[:, :, 2]
-    R = (r > 110) & ((r - g) > 30)
-    D = (r + g + b) < 260
-    rc, dc = R.sum(1), D.sum(1)
-    ok = (rc + dc > 60) & (rc > 1) & (rc < 129) & (dc > 5)
-    ys = np.where(ok)[0]
-    ys = ys[(ys >= CFG['hp_min_y']) & (ys < arr.shape[0])]
-    bands, cur = [], []
-    for y in ys:
-        if cur and y - cur[-1] > 3:
-            bands.append(cur)
-            cur = []
-        cur.append(int(y))
-    if cur:
-        bands.append(cur)
-    bands = [bb for bb in bands if len(bb) >= 3]
-    out = []
-    for bb in bands:
-        pcts = sorted([round(rc[y] / (rc[y] + dc[y]) * 100, 1) for y in bb
-                       if rc[y] >= 5 and rc[y] + dc[y] <= 135])
-        if not pcts:
-            pcts = sorted([round(rc[y] / (rc[y] + dc[y]) * 100, 1) for y in bb])
-        out.append(((bb[0] + bb[-1]) // 2, float(pcts[len(pcts) // 2])))
-    return out
+def is_result_screen(txt, url=None):
+    """結算／勝利畫面（URL 一定係 #result_multi/...）。"""
+    if url is None:
+        try:
+            url = page_url()
+        except Exception:
+            url = ''
+    return ('result_multi' in (url or '')) or any(m in (txt or '') for m in RESULT_MARKERS)
 
 
-def build_view(txt, img, layout):
-    cards = parse_cards(txt)
-    bands = hp_bands(img)
-    used = set()
-    view = []
-    for i, c in enumerate(cards):
-        if c is None:
-            continue
-        match = None
-        for j, (top, time_label) in enumerate(layout):
-            if j not in used and time_label == c['time']:
-                match = (j, top)
+def handle_result_screen(txt):
+    """勝利／結算畫面：一路撳 OK，最後撳「救援依頼一覧へ」返列表。回 True 代表已處理。"""
+    if not is_result_screen(txt):
+        return False
+    log('result screen -> 處理結算')
+    for _ in range(12):
+        if click_data_name('救援依頼一覧へ') or click_text('救援依頼一覧へ'):
+            time.sleep(rnd(1.5, 2.5))
+            return True
+        if not click_ok():
+            break
+        time.sleep(rnd(1.5, 2.5))
+        txt = read_text()
+        if is_list_screen(txt):
+            return True
+    log('結算畫面處理完，仲未見到列表 -> navigate 返列表')
+    return return_to_list(skip_result=True)
+
+
+UNCLAIMED_ITEM_JS = """
+(() => {
+  const els = document.querySelectorAll('.btn-multi-raid.lis-raid');
+  if (!els.length) return null;
+  const e = els[0];
+  e.scrollIntoView({block: 'center'});
+  const r = e.getBoundingClientRect();
+  if (r.width < 40 || r.height < 20) return null;
+  return {x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2),
+          n: els.length, t: (e.textContent || '').trim().replace(/\\s+/g, ' ').slice(0, 34)};
+})()
+""".strip()
+
+
+def clear_unclaimed(max_items=None):
+    """清「未確認バトル」：淨係開結果頁就已經確認到（獎勵會入帳）。
+
+    唔清嘅話累積到 5 件，遊戲就會拒絕參加任何 multi battle
+    （彈「未確認バトルを確認して下さい。」）—— 舊版最易玩死帳號嘅位。
+    """
+    if max_items is None:
+        max_items = CFG['unclaimed_max']
+    log('清理未確認バトル ...')
+    done = 0
+    for _ in range(max_items):
+        try:
+            if page_url() != CFG['unclaimed_url']:
+                cdp_call('Page.navigate', {'url': CFG['unclaimed_url']}, timeout=30)
+                time.sleep(rnd(2.5, 3.5))
+            item = evaluate(UNCLAIMED_ITEM_JS)
+        except CaptchaDetected:
+            raise
+        except Exception as e:
+            log('未確認バトル：讀取失敗', repr(e))
+            return done
+        if not item:
+            log('未確認バトル：清完 ✓（今次清咗 %d 件）' % done)
+            if LIST_URL and 'unclaimed' in page_url():
+                cdp_call('Page.navigate', {'url': LIST_URL}, timeout=30)
+                time.sleep(rnd(2.0, 3.0))
+            return done
+        log('  確認未確認バトル：%s' % item.get('t'))
+        click_viewport(int(item['x']), int(item['y']))
+        time.sleep(rnd(2.0, 3.0))
+        # 結果頁：撳「救援依頼一覧へ」或者 OK 行完佢（撳唔到都可以，開過就當確認）
+        for _ in range(4):
+            txt = read_text()
+            if 'unclaimed' in page_url():
                 break
-        if match is None:
-            continue
-        used.add(match[0])
-        expected = match[1] - CFG['hp_bar_offset']
-        best = min(bands, key=lambda b: abs(b[0] - expected), default=None)
-        if best is not None and abs(best[0] - expected) <= 14:
-            view.append({'i': i, 'count': c['count'], 'time': c['time'], 'name': c['name'],
-                         'hp': best[1], 'ym': best[0]})
-    return view
+            if not (is_result_screen(txt) or 'btn-usual-ok' in txt or '報酬' in txt):
+                break
+            if click_data_name('救援依頼一覧へ') or click_ok():
+                time.sleep(rnd(1.2, 2.0))
+                break
+            time.sleep(rnd(0.8, 1.5))
+        done += 1
+    log('未確認バトル：處理咗 %d 件（可能仲有）' % done)
+    return done
 
 
-def ok_cand(v):
-    hp, ym = v.get('hp'), v.get('ym')
-    if hp is None or ym is None:
-        return False
-    n = v['count']
-    if n <= 0 or n >= 6:
-        return False
-    for max_n, min_hp in CFG['hp_thresholds']:
-        if n <= max_n:
-            return hp >= min_hp
-    return hp >= CFG['hp_thresholds'][-1][1]
-
-
-def is_priority_candidate(v):
-    return v['count'] == 1 and v['hp'] is not None and v['hp'] >= 90
-
-
-def find_candidate_on_list(txt, max_scrolls=None):
-    """由頂掃到底：先揀任何 1/6 HP90+；冇就返第一個符合原規則嘅候選。"""
-    if max_scrolls is None:
-        max_scrolls = CFG['list_scroll_max']
-    last_tops = None
-    first_normal = None
-    first_normal_step = None
-    scanned_step = 0
-    for step in range(max_scrolls + 1):
-        scanned_step = step
-        img = screenshot()
-        layout = read_layout()
-        if not layout:
-            read_text()
-            log('layout empty -> stop list scan')
-            return None
-        view = build_view(txt, img, layout)
-        log('view' if step == 0 else 'view(scroll%d)' % step, view)
-        eligible = [v for v in view if ok_cand(v)]
-        priority = next((v for v in eligible if is_priority_candidate(v)), None)
-        if priority:
-            return priority
-        if first_normal is None and eligible:
-            first_normal = eligible[0]
-            first_normal_step = step
-        tops = [top for top, _ in layout]
-        if last_tops == tops:
-            break
-        last_tops = tops
-        if step >= max_scrolls:
-            break
-        if not scroll_down():
-            break
-        time.sleep(rnd(0.45, 0.7))
-    if first_normal is None:
-        return None
-    if first_normal_step != scanned_step:
-        if not scroll_top():
-            return None
-        time.sleep(rnd(0.2, 0.35))
-        for _ in range(first_normal_step):
-            if not scroll_down():
-                return None
-            time.sleep(rnd(0.45, 0.7))
-    return first_normal
-
-
-def return_to_list():
+def return_to_list(skip_result=False):
     """返「救援依頼一覧」：navigate 去列表 URL（舊版撳書籤「本」）。"""
     if not LIST_URL:
         log('！冇列表 URL，返唔到列表')
         return False
+    # 如果而家喺結算／勝利畫面，先撳「救援依頼一覧へ」（唔好硬 navigate 走，會漏咗結算）
+    if not skip_result:
+        try:
+            txt = read_text()
+            if is_result_screen(txt, page_url()):
+                handle_result_screen(txt)
+                if is_list_screen(read_text()):
+                    return True
+        except CaptchaDetected:
+            raise
+        except Exception:
+            pass
     for attempt in range(3):
         try:
             if page_url() != LIST_URL:
@@ -645,6 +826,7 @@ def return_to_list():
 def run(dry=False):
     global LIST_URL
     non_list_streak = 0
+    battles_done = 0
     while True:
         try:
             if TAB is None or TAB.closed:
@@ -655,18 +837,23 @@ def run(dry=False):
                 bind(PORT, TARGET_ID)
                 continue
             if dry:
+                scroll_top()          # 捲返頂先讀（純 JS，唔會郁到滑鼠）
+                time.sleep(rnd(0.2, 0.4))
                 txt = read_text()
-                layout = read_layout()
-                img = screenshot()
+                info = evaluate(VIEWPORT_JS) or {}
                 log('title', page_title())
                 log('url', page_url())
-                log('viewport', viewport())
+                log('viewport', viewport(), 'dpr', evaluate('devicePixelRatio'), 'scroll', info)
                 log('textlen', len(txt))
-                log('layout', layout)
-                log('hp_bands', hp_bands(img))
-                log('view', build_view(txt, img, layout))
+                cards = list_cards()
+                log('cards', [(c['i'], c['count'], c['hp'], c['time'], c['request'][:12]) for c in cards])
+                img = screenshot()
                 log('turn_sim', round(turn_sim(img), 3))
                 log('is_list_screen', is_list_screen(txt))
+                log('refresh at', evaluate(POINT_JS.replace('__SEL__', _jstr(CFG['refresh_sel']))))
+                log('preset4 at', evaluate(POINT_JS.replace('__SEL__', _jstr(CFG['preset_sel']))))
+                img.save(os.path.join(HERE, '_page.png'))
+                log('screenshot saved: _page.png', img.size)
                 return
             scroll_top()
             time.sleep(rnd(0.1, 0.4))
@@ -675,7 +862,23 @@ def run(dry=False):
                 continue
             if dismiss_max3_dialog(txt):
                 continue
+            if '未確認バトルを確認して下さい' in txt:
+                log('！遊戲話未確認バトル太多（>=5 就唔准入 raid）-> 撳 OK 去清')
+                click_ok()
+                time.sleep(rnd(1.5, 2.5))
+                clear_unclaimed()
+                continue
+            if ('ログインするアカウントを選択してください' in txt) or ('ゲーム初期設定' in txt) \
+                    or ('ログイン' in txt and 'キャンセル' in txt):
+                log('！！！ 而家係 GBF 登入／帳號選擇畫面 -> 停手，請人手登入一次'
+                    '（喺彈出嗰個 Chrome 窗登入，之後呢個 profile 會記住）')
+                return
             if not is_list_screen(txt):
+                if is_result_screen(txt):
+                    log('而家喺勝利／結算畫面 -> 行完結算先')
+                    handle_result_screen(txt)
+                    non_list_streak = 0
+                    continue
                 non_list_streak += 1
                 log('not list screen; wait', non_list_streak, txt[:40].replace('\n', ' '))
                 if non_list_streak >= 3:
@@ -688,7 +891,7 @@ def run(dry=False):
             non_list_streak = 0
             if CFG['raid'] not in txt:
                 log('list is not on 設定4 -> click 設定4')
-                if not click(*CFG['preset4']):
+                if not click_sel(CFG['preset_sel']):
                     time.sleep(rnd(0.3, 0.8))
                     continue
                 time.sleep(rnd(1.0, 2.0))
@@ -698,7 +901,7 @@ def run(dry=False):
                     time.sleep(rnd(0.3, 0.8))
                     continue
             old_txt = txt
-            click(*CFG['list_refresh'])
+            click_sel(CFG['refresh_sel'])
             refreshed = False
             dismissed = False
             deadline = time.time() + 6.0
@@ -724,12 +927,11 @@ def run(dry=False):
                 time.sleep(rnd(0.3, 0.8))
                 continue
             time.sleep(rnd(0.35, 0.65))
-            cand = find_candidate_on_list(txt)
+            cand = find_candidate_on_list()
             if not cand:
                 continue
             log('CANDIDATE', cand)
-            # cand['ym'] 係 viewport 座標（HP 條偵測讀嘅係 CDP 截圖），所以用 click_viewport
-            if not click_viewport(CFG['candidate_hp_x'], cand['ym']):
+            if not click_card(cand['i']):
                 time.sleep(rnd(0.3, 0.8))
                 continue
             time.sleep(rnd(1.0, 2.0))
@@ -741,7 +943,7 @@ def run(dry=False):
             if 'サポーター' not in txt:
                 if ('参戦人数' in txt) or ('上限' in txt):
                     log('limit dialog (after candidate) -> OK')
-                    click(*CFG['dialog_limit_ok'])
+                    click_ok()
                     time.sleep(rnd(0.5, 1.5))
                     continue
                 time.sleep(rnd(0.5, 1.5))
@@ -756,9 +958,9 @@ def run(dry=False):
             for _ in range(5):
                 if 'パーティ編成変更' in txt:
                     log('party change confirm -> OK')
-                    click(*CFG['party_change_ok'])
+                    click_ok(CFG['party_change_ok'])
                 elif 'サポーター' in txt:
-                    click(*CFG['party_confirm'])
+                    click_ok(CFG['party_confirm'])
                 else:
                     break
                 time.sleep(rnd(1.0, 2.0))
@@ -778,113 +980,62 @@ def run(dry=False):
                 continue
             if '参戦人数' in txt or '上限' in txt:
                 log('limit dialog -> dismiss')
-                click(*CFG['dialog_limit_dismiss'])
+                click_ok(CFG['victory_ok'])
                 time.sleep(rnd(0.3, 1.2))
                 continue
-            reached = False
-            for j in range(40):
-                time.sleep(rnd(0.4, 1.0))
-                if turn_sim(screenshot()) >= CFG['turn_ready_sim']:
-                    reached = True
-                    break
-            if not reached:
-                log('battle screen not reached in 40s -> continue')
+            # ---- 戰鬥：等 DOM 講「可以出招」-> reload 清入場動畫 -> 撳 FULL -> 等回合轉 ----
+            st = wait_battle_ready(45)
+            if not st:
+                log('battle screen not ready in 45s -> continue')
                 continue
-            log('TURN1 screen reached after', j + 1, 's')
-            reload('battle reset')
-            done = False
-            unknown_streak = 0
-            for k in range(200):
-                sim = -1.0
-                for _ in range(20):
-                    time.sleep(rnd(0.2, 0.4))
-                    sim = turn_sim(screenshot())
-                    if sim >= CFG['turn_changed_sim']:
-                        break
-                log('cycle', k, 'sim', round(sim, 3))
-                if sim < CFG['turn_changed_sim']:
-                    txt = read_text()
-                    if dismiss_ended_dialog(txt):
-                        unknown_streak = 0
-                        continue
-                    if is_max3_dialog(txt):
-                        dismiss_max3_dialog(txt)
-                        unknown_streak = 0
-                        continue
-                    if 'バトルに勝利' in txt:
-                        log('victory dialog -> OK')
-                        click(*CFG['victory_ok'])
-                        time.sleep(rnd(2.0, 3.0))
-                        unknown_streak = 0
-                        continue
-                    if '獲得経験値' in txt:
-                        log('exp dialog -> OK')
-                        click(*CFG['exp_ok'])
-                        time.sleep(rnd(2.0, 3.0))
-                        unknown_streak = 0
-                        continue
-                    if 'ミッション達成' in txt:
-                        log('mission dialog -> 閉じる')
-                        click(*CFG['mission_close'])
-                        time.sleep(rnd(2.0, 3.0))
-                        unknown_streak = 0
-                        continue
-                    if ('救援依頼一覧へ' in txt) or ('QUEST RESULT' in txt):
-                        log('quest result -> 救援依頼一覧へ')
-                        click_text('救援依頼一覧へ')
-                        time.sleep(rnd(2.0, 3.0))
-                        unknown_streak = 0
-                        continue
-                    if 'トレジャーアビリティ' in txt:
-                        log('treasure dialog -> 閉じる')
-                        click(*CFG['treasure_close'])
-                        time.sleep(rnd(2.0, 3.0))
-                        unknown_streak = 0
-                        continue
-                    if is_list_screen(txt):
-                        log('back on list screen -> restart loop')
-                        done = True
-                        break
-                    if unknown_streak == 0:
-                        try:
-                            screenshot().save(os.path.join(HERE, 'debug_lowsim.png'))
-                        except Exception:
-                            pass
-                    unknown_streak += 1
-                    log('unknown screen text', unknown_streak, txt[:90].replace('\n', ' '))
-                    if unknown_streak >= CFG['unknown_screen_limit']:
-                        log('！連續', unknown_streak, '次 unknown screen -> 停止，唔再送輸入，請人手處理')
-                        return
-                    time.sleep(rnd(0.5, 1.5))
-                    continue
-                unknown_streak = 0
-                if sim < CFG['turn_ready_sim']:
-                    log('TURN changed -> 返列表')
-                    return_to_list()
-                    done = True
+            log('battle ready (TURN %s)' % st.get('turn'))
+            st = reload_and_wait_battle(45)
+            if not st:
+                log('reload 之後戰鬥畫面未 ready -> continue')
+                continue
+            turn0 = turn_number(st)
+            if random.random() < 0.04:
+                d = rnd(0.3, 1.5)
+                log('hesitate %.1fs' % d)
+                time.sleep(d)
+            log('撳 FULL (TURN %s)' % turn0)
+            if not click_full():
+                log('搵唔到 FULL 掣 -> 返列表')
+                return_to_list()
+                continue
+            broke = False
+            to_list = True
+            deadline = time.time() + CFG['battle_turn_wait']
+            while time.time() < deadline:
+                time.sleep(rnd(0.4, 0.7))
+                txt = read_text()
+                if dismiss_ended_dialog(txt):
+                    broke = True
                     break
-                if k == 0:
-                    time.sleep(rnd(*CFG['first_full_wait']))
-                else:
-                    time.sleep(rnd(0.7, 1.8))
-                if random.random() < 0.04:
-                    d = rnd(0.3, 1.5)
-                    log('hesitate %.1fs' % d)
-                    time.sleep(d)
-                if not click(*CFG['full_attack']):
-                    log('FULL 撳唔到 -> 等 %.1fs 後 reload 再試' % CFG['full_idle_refresh'])
-                wait_until = time.time() + CFG['full_idle_refresh']
-                changed = False
-                while time.time() < wait_until:
-                    time.sleep(rnd(0.4, 0.7))
-                    if turn_sim(screenshot()) < CFG['turn_ready_sim']:
-                        changed = True
-                        break
-                if not changed:
-                    log('FULL 後 %.1fs 冇動靜 -> reload 再試' % CFG['full_idle_refresh'])
-                    reload('full idle')
-            if not done:
-                log('turn change not detected -> restart outer loop')
+                if is_max3_dialog(txt):
+                    dismiss_max3_dialog(txt)
+                    broke = True
+                    to_list = False
+                    break
+                if is_result_screen(txt):
+                    log('勝利／結算畫面 -> 行完佢')
+                    handle_result_screen(txt)
+                    broke = True
+                    to_list = False
+                    break
+                t2 = turn_number()
+                if t2 is not None and turn0 is not None and t2 != turn0:
+                    log('TURN %s -> %s（回合已轉）' % (turn0, t2))
+                    broke = True
+                    break
+            if not broke:
+                log('等咗 %.0fs 都未見回合轉／結算 -> 照樣返列表' % CFG['battle_turn_wait'])
+            if to_list:
+                return_to_list()
+            battles_done += 1
+            if CFG['unclaimed_every'] and battles_done % CFG['unclaimed_every'] == 0:
+                log('打咗 %d 場 -> 順手清未確認バトル（5 件以上會封鎖參戰）' % battles_done)
+                clear_unclaimed()
         except KeyboardInterrupt:
             print('STOP')
             break
@@ -922,7 +1073,12 @@ def write_sticky_port(port):
 
 
 def ensure_chrome(args):
-    """回傳 debug port。已經有 debug Chrome 就沿用，冇就開一個。"""
+    """回傳 debug port。已經有 debug Chrome 就沿用，冇就開一個。
+
+    注意：Chrome 由 90 版左右開始**唔准用預設 profile 開 remote debugging**
+    （會出 "DevTools remote debugging requires a non-default data directory"），
+    所以一定要用一個獨立 profile 資料夾（預設 `chrome-profile/`）。
+    """
     if args.port:
         if not cdp.port_alive(args.port):
             raise SystemExit('port %d 冇 DevTools 回應（Chrome 有冇用 --remote-debugging-port 開？）' % args.port)
@@ -936,14 +1092,7 @@ def ensure_chrome(args):
     chrome = args.chrome or cdp.find_chrome()
     if not chrome:
         raise SystemExit('搵唔到 chrome.exe，用 --chrome 指路。')
-    profile = args.profile_dir or cdp.default_profile_dir()
-    using_default = (os.path.abspath(profile).lower() == os.path.abspath(cdp.default_profile_dir()).lower())
-    if using_default and cdp.chrome_running() and not args.force:
-        raise SystemExit(
-            'Chrome 已經開緊，用緊同一個 profile，新開嘅話 --remote-debugging-port 會被無視。\n'
-            '  1) 完全關閉 Chrome 再跑呢個 bat，或\n'
-            '  2) 用 --profile-dir 指一個獨立 profile 資料夾（要重新登入 GBF），或\n'
-            '  3) 自己開 Chrome 加 --remote-debugging-port=PORT，再用 --port PORT。')
+    profile = args.profile_dir or os.path.join(HERE, 'chrome-profile')
     port = cdp.free_port()
     log('開 Chrome（隨機 debug port %d，profile：%s）' % (port, profile))
     cdp.launch_chrome(port, profile, url=args.url, chrome=chrome)
@@ -958,14 +1107,14 @@ def main():
     parser = argparse.ArgumentParser(description='GBF 自動刷本（CDP 版：唔搶滑鼠、唔搶 foreground）')
     parser.add_argument('--port', type=int, help='連去已經開住嘅 debug port（唔開新 Chrome）')
     parser.add_argument('--chrome', help='chrome.exe 路徑')
-    parser.add_argument('--profile-dir', help='Chrome user-data-dir（預設用你本機 profile）')
+    parser.add_argument('--profile-dir', help='Chrome user-data-dir（預設 ./chrome-profile）')
     parser.add_argument('--url', default=cdp.DEFAULT_URL, help='要開嘅遊戲網址')
     parser.add_argument('--list-url', help='「救援依頼一覧」URL（唔指定就自動搵書籤「本」或沿用開機時嗰頁）')
     parser.add_argument('--no-launch', action='store_true', help='唔准自動開 Chrome')
-    parser.add_argument('--force', action='store_true', help='就算 Chrome 開緊都用預設 profile 夾硬開多個')
     parser.add_argument('--launch-timeout', type=float, default=45.0)
-    parser.add_argument('--dry', action='store_true', help='只讀畫面印狀態（view／turn_sim），唔送任何輸入')
+    parser.add_argument('--dry', action='store_true', help='只讀畫面印狀態，唔送任何輸入')
     parser.add_argument('--check', action='store_true', help='只列出 Chrome 分頁然後離開')
+    parser.add_argument('--no-cleanup', action='store_true', help='開場唔清未確認バトル')
     args = parser.parse_args()
 
     port = ensure_chrome(args)
@@ -979,10 +1128,11 @@ def main():
     bind(port)
     log('connected target', TARGET_ID, page_title(), page_url())
 
+    profile = args.profile_dir or os.path.join(HERE, 'chrome-profile')
     if args.list_url:
         LIST_URL = args.list_url
     if not LIST_URL:
-        LIST_URL = cdp.find_bookmark_url('本', args.profile_dir or cdp.default_profile_dir())
+        LIST_URL = cdp.find_bookmark_url('本', profile)
         if LIST_URL:
             log('列表 URL（書籤「本」）', LIST_URL)
     if not LIST_URL:
@@ -992,6 +1142,15 @@ def main():
                 log('列表 URL（啟動時嗰頁）', LIST_URL)
         except Exception:
             pass
+
+    if not args.no_cleanup and not args.dry:
+        try:
+            clear_unclaimed()
+        except CaptchaDetected:
+            handle_captcha_stop()
+            return
+        except Exception as e:
+            log('開場清未確認バトル失敗', repr(e))
 
     try:
         run(dry=args.dry)
