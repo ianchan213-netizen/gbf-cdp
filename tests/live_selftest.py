@@ -36,7 +36,9 @@ PAGE = """<!doctype html>
   #go  { position:absolute; left:200px; top:600px; width:220px; height:60px; }
   #list{ position:absolute; left:0;    top:700px; width:400px; height:240px; overflow-y:auto;
          background:#1b2129; }
-  .row { height:78px; border-bottom:1px solid #333; padding:6px; }
+  .btn-multi-raid { height:78px; border-bottom:1px solid #333; padding:6px; }
+  .prt-raid-gauge { height:8px; background:#333; }
+  .prt-raid-gauge-inner { height:8px; background:#3c6; }
   #countdown { position:absolute; left:460px; top:520px; }
   #ticks { position:absolute; left:600px; top:20px; font:40px monospace; color:#fff;
            background:#000; }
@@ -59,8 +61,13 @@ PAGE = """<!doctype html>
   const list = document.getElementById('list');
   for (let i = 0; i < 40; i++) {
     const d = document.createElement('div');
-    d.className = 'row';
-    d.textContent = 'row ' + i;
+    d.className = 'btn-multi-raid';
+    d.innerHTML =
+      '<div class="txt-raid-name">シエテＨＬ</div>' +
+      '<div class="prt-raid-gauge"><div class="prt-raid-gauge-inner" style="width:' +
+        (95 - i) + '%"></div></div>' +
+      '<div class="prt-flees-in">' + (1 + (i % 5)) + '/6</div>' +
+      '<div class="prt-remaining-time">00:2' + (i % 10) + ':00</div>';
     list.appendChild(d);
   }
   window.__ticks = 0;
@@ -145,9 +152,11 @@ def main():
         check('gbf_cdp.read_text() 取得 innerText', 'TARGET' in txt and '救援依頼一覧へ' in txt,
               repr(txt[:40]))
 
-        rows = g.read_layout()
-        check('gbf_cdp.read_layout() 找到倒數文字和座標',
-              any(label == '00:27:07' and abs(top - 520) <= 3 for top, label in rows), str(rows))
+        cards = g.list_cards()
+        check('gbf_cdp.list_cards() 讀到卡片（名稱／HP／人數／倒數）',
+              len(cards) >= 3 and cards[0].get('name') == 'シエテＨＬ'
+              and cards[0].get('hp') == 95.0 and cards[0].get('count') == 1,
+              str(cards[:2]))
 
         shot = g.screenshot()
         check('gbf_cdp.screenshot() 截到圖', shot.size[0] > 100 and shot.size[1] > 100,
@@ -180,15 +189,6 @@ def main():
         check('mouseup 帶有 buttons=0',
               bool(up) and up[-1]['buttons'] == 0 and up[-1]['button'] == 0, str(up[-1:]))
 
-        # ---- 視窗座標 -> viewport 座標轉換（page_top）----
-        session.evaluate('window.__events = []')
-        g.click(300, 450)          # 450 - page_top(110) = 340
-        time.sleep(0.4)
-        events = session.evaluate('window.__events') or []
-        check('gbf_cdp.click() 有做 page_top 轉換',
-              bool(events) and abs(events[-1]['y'] - 340) <= 4,
-              str(events[-1:] if events else None))
-
         # ---- 用文字找按鈕再點擊 ----
         session.evaluate('window.__events = []')
         check('gbf_cdp.click_text() 找到「救援依頼一覧へ」', g.click_text('救援依頼一覧へ'))
@@ -199,10 +199,10 @@ def main():
               str(events[-1:] if events else None))
 
         # ---- 捲動 ----
-        moved = g.scroll_down()
+        moved = g.scroll_step()
         time.sleep(0.2)
         top_after = session.evaluate('document.getElementById("list").scrollTop')
-        check('gbf_cdp.scroll_down() 捲得動列表', moved and top_after > 0,
+        check('gbf_cdp.scroll_step() 捲得動卡片列表', moved and top_after > 0,
               'scrollTop=%s' % top_after)
         g.scroll_top()
         time.sleep(0.2)

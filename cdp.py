@@ -334,12 +334,20 @@ def chrome_running():
     return b'chrome.exe' in (out.stdout or b'')
 
 
+# 「這個 script 自己開的」Chrome process。沿用既有 instance 的情況不會記在這裡。
+_LAUNCHED = {'proc': None}
+
+
 def launch_chrome(port, profile_dir=None, url=DEFAULT_URL, chrome=None, extra=(), detach=True):
     """開一個帶 debug port 的 Chrome。
 
     不會加 --enable-automation／--headless。加了一堆 disable-background-* 旗標，
     是要讓分頁在背景／被遮住時不會被 Chrome 節流（renderer 停了就截不到畫面）。
     回傳 Popen（呼叫者想收拾就先 terminate 它）。
+
+    debug port 明確綁 loopback（--remote-debugging-address=127.0.0.1），
+    不依賴 Chrome 的預設值；開出去的 process 會記在 _LAUNCHED，讓呼叫者可以
+    用 kill_launched_chrome() 收拾「自己開的那一個」。
 
     detach=True：讓 Chrome 不會跟著這個 console／父 process 一起死
     （Windows 上要 CREATE_BREAKAWAY_FROM_JOB，否則父 process 結束時 job object
@@ -352,6 +360,7 @@ def launch_chrome(port, profile_dir=None, url=DEFAULT_URL, chrome=None, extra=()
     args = [
         chrome,
         '--remote-debugging-port=%d' % port,
+        '--remote-debugging-address=127.0.0.1',
         '--user-data-dir=%s' % profile_dir,
         '--no-first-run',
         '--no-default-browser-check',
@@ -366,10 +375,52 @@ def launch_chrome(port, profile_dir=None, url=DEFAULT_URL, chrome=None, extra=()
     if detach and os.name == 'nt':
         flags = 0x00000008 | 0x01000000          # DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB
     try:
-        return subprocess.Popen(args, close_fds=True, creationflags=flags)
+        proc = subprocess.Popen(args, close_fds=True, creationflags=flags)
     except OSError:
         # job object 不准 breakaway：退回做普通 spawn
-        return subprocess.Popen(args, close_fds=True)
+        proc = subprocess.Popen(args, close_fds=True)
+    _LAUNCHED['proc'] = proc
+    return proc
+
+
+def kill_launched_chrome(timeout=8.0):
+    """收拾本次啟動的 Chrome；回傳 True 代表真的殺了一個 process。
+
+    只處理「我們自己 spawn 的」那一個：
+    - 如果那個 process 早就結束（例如單一實例機制把命令交棒給既有 Chrome，
+      我們 spawn 的 process 會立刻退出），poll() 不是 None -> 什麼都不做，
+      絕對不會誤殺你原本開著的 Chrome。
+    - Windows 上用 taskkill /T 連子 process 一起收乾淨。
+    """
+    proc = _LAUNCHED.get('proc')
+    _LAUNCHED['proc'] = None
+    if proc is None:
+        return False
+    try:
+        if proc.poll() is not None:
+            return False
+    except Exception:
+        return False
+    pid = getattr(proc, 'pid', None)
+    if pid is None:
+        return False
+    try:
+        if os.name == 'nt':
+            subprocess.run(['taskkill', '/PID', str(pid), '/T', '/F'],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=timeout)
+        else:
+            proc.terminate()
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            return False
+    try:
+        proc.wait(timeout=timeout)
+    except Exception:
+        pass
+    return True
 
 
 def wait_debug_port(port, timeout=45.0):

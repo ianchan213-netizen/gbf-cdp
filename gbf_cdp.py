@@ -25,8 +25,11 @@ import json
 import os
 import random
 import re
+import signal
 import sys
+import threading
 import time
+from collections import deque
 
 import numpy as np
 from PIL import Image
@@ -74,17 +77,56 @@ CFG = {
     # ---- 節奏 ----
     'battle_turn_wait': 90.0,         # 點擊 FULL 之後等幾秒（full-auto 出招實測要 ~15s）
     'unknown_screen_limit': 15,
-    'captcha_markers': ('access verification', 'enter the verification below',
-                        'enter verification here', 'captcha'),
+    'captcha_markers': (
+        'access verification', 'enter the verification below', 'enter verification here',
+        'verify you are human', 'just a moment', 'checking your browser',
+        'captcha', 'recaptcha', 'hcaptcha', 'cf-challenge',
+        'ロボットではありません', '人機驗證', '驗證碼', '請完成驗證',
+    ),
     'list_wait': 20.0,
     'tab_rebind_wait': 3.0,
     'max3_rest': (175.0, 200.0),      # 「最大3つ」上限提示後休息幾秒
+
+    # ---- 輪詢節奏（降低 CDP 呼叫量）----
+    # 每一輪只打一次 probe（小 payload）；innerText 這種昂貴讀取改成每 text_every
+    # 輪才做一次，或是 probe 說「畫面跳出東西了」才做。
+    'poll_min': 0.30,                 # 剛開始查得比較密
+    'poll_max': 0.90,                 # 之後退避到這個間隔
+    'poll_growth': 1.20,              # 每次沒變化就乘這個倍率
+    'text_every': 4,                  # 每幾輪才做一次完整的 innerText 讀取
+
+    # ---- 不可逆失敗的斷路器：連續失敗到門檻就安全停止，不要無限重試 ----
+    'max_consecutive_errors': 8,      # 未預期例外
+    'max_consecutive_offpage': 10,    # 一直不是 GBF 分頁（被登出／被導向驗證頁）
+    'max_consecutive_rebind': 3,      # CDP 重新連線失敗
+
+    # ---- 停止時的本機通知 ----
+    'notify_popup': False,            # True 才會額外跳 MessageBox（預設只有音效＋console）
+
     # 未確認バトル：遊戲寫明 5 件以上就不能參加 multi battle。
     # 進入 raid 打過之後離開，raid 之後結束就會變成「未確認」，所以要定期清理。
     'unclaimed_url': 'https://game.granbluefantasy.jp/#quest/assist/unclaimed',
     'unclaimed_every': 2,             # 每打多少場清一次未確認バトル
     'unclaimed_max': 20,              # 一次最多清多少件
 }
+
+# 驗證／反機器人頁面的網址特徵：URL 與 iframe src 都套這個。
+# 只看 innerText 會漏掉「驗證框在 iframe 裡」或字體替換／語系切換的情況。
+CHALLENGE_URL_RE = re.compile(
+    r'challenges\.cloudflare\.com'
+    r'|/cdn-cgi/(?:challenge-platform|l/chk_)'
+    r'|recaptcha|hcaptcha|captcha'
+    r'|geo\.captcha-delivery\.com'
+    r'|/_sec/cp_challenge/'
+    r'|perimeterx|datadome'
+    r'|access[-_/]?verification',
+    re.I)
+
+# 驗證元件的 DOM 特徵（純文字比對被繞過時還有這一層）
+CHALLENGE_MARK_SELS = (
+    '[class*=captcha]', '[id*=captcha]', '[data-sitekey]',
+    '.g-recaptcha', '#cf-wrapper', '#challenge-form', '[id*=challenge-form]',
+)
 
 try:
     sys.stdout.reconfigure(encoding='utf-8', errors='replace')
@@ -104,8 +146,14 @@ TAB = None          # cdp.CDP 連線
 TARGET_ID = None    # 目前連線的 target id
 LIST_URL = None     # 返回列表要 navigate 到哪裡
 PORT = None
+STOPPED = False     # 安全停止後就不再送出任何輸入
+BATTLES_DONE = 0
+KEEP_CHROME = False
 _MOUSE = [300, 300]   # 上次送出到頁面的 hover 位置（CDP 讀不到真實 hover，所以自己記錄）
 _VP = [None]
+
+# 最近做過什麼：停止時一起寫進 JSON，方便回放排查
+TRAIL = deque(maxlen=40)
 
 
 def log(*a):
@@ -118,13 +166,22 @@ def log(*a):
         pass
 
 
+def note(action, **extra):
+    """記錄一個動作到 TRAIL（不印 log，避免洗畫面）。"""
+    item = {'t': time.strftime('%H:%M:%S'), 'a': action}
+    for key, value in extra.items():
+        item[key] = value
+    TRAIL.append(item)
+    return item
+
+
+def trail_snapshot(n=20):
+    return list(TRAIL)[-n:]
+
+
 # ===================== 模擬真人隨機性 =====================
 def rnd(a, b):
     return random.uniform(a, b)
-
-
-def pause(base, var=0.25, lo=0.02):
-    time.sleep(max(lo, base * random.uniform(1 - var, 1 + var)))
 
 
 # ===================== 連線管理 =====================
@@ -210,19 +267,140 @@ def captcha_present(txt):
     return any(m in t for m in CFG['captcha_markers'])
 
 
-def handle_captcha_stop():
-    log('！！！ CAPTCHA / Access Verification 出現 -> 立即停止，不會再送出任何輸入。請手動完成驗證，之後自行重新啟動。')
+def challenge_signals(state):
+    """從 probe 回傳值找出所有「這是驗證／反機器人頁面」的跡象。
+
+    只比對 innerText 會漏掉兩種情況：驗證框其實在 iframe 裡，或是靠字體替換／
+    語系切換讓文字對不上。所以另外看 URL、iframe src 與 DOM 節點特徵。
+    """
+    state = state or {}
+    out = []
+    url = state.get('url') or ''
+    if CHALLENGE_URL_RE.search(url):
+        out.append('url=%s' % url[:120])
+    for src in (state.get('frames') or []):
+        if CHALLENGE_URL_RE.search(src or ''):
+            out.append('iframe=%s' % (src or '')[:120])
+    for mark in (state.get('marks') or []):
+        out.append('dom=%s' % mark)
+    return out
+
+
+def check_challenge(state):
+    """probe 結果有驗證跡象就立刻拋 CaptchaDetected（由呼叫端負責停機）。"""
+    signals = challenge_signals(state)
+    if signals:
+        raise CaptchaDetected('；'.join(signals[:4]))
+    return signals
+
+
+# ===================== 安全停止：留下完整案發現場 =====================
+def _notify(message, title='GBF CDP 已停止'):
+    """本機通知：console bell + Windows 系統嗶聲（不阻塞、不搶焦點）。
+
+    CFG['notify_popup'] 打開才會額外跳一個 MessageBox。
+    """
     try:
-        screenshot().save(os.path.join(HERE, 'captcha_stop.png'))
-        log('captcha screenshot saved: captcha_stop.png')
+        sys.stdout.write('\a')
+        sys.stdout.flush()
+    except Exception:
+        pass
+
+    def _beep():
+        try:
+            import winsound
+            for freq in (880, 660, 880):
+                winsound.Beep(freq, 180)
+        except Exception:
+            pass
+
+    try:
+        threading.Thread(target=_beep, daemon=True).start()
+    except Exception:
+        pass
+
+    if not CFG['notify_popup']:
+        return
+
+    def _popup():
+        try:
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(
+                None, '%s\n\n%s' % (message, title), title,
+                0x00000030 | 0x00040000)          # MB_ICONWARNING | MB_TOPMOST
+        except Exception:
+            pass
+
+    try:
+        threading.Thread(target=_popup, daemon=True).start()
+    except Exception:
+        pass
+
+
+def stop_and_capture(reason, kind='stop', extra=None):
+    """安全停止：留下截圖 + JSON 案發現場，之後不再送出任何輸入。"""
+    global STOPPED
+    STOPPED = True
+    stamp = time.strftime('%Y-%m-%d %H:%M:%S')
+    url = title = ''
+    try:
+        url = page_url() or ''
+    except Exception:
+        pass
+    try:
+        title = page_title() or ''
+    except Exception:
+        pass
+    try:
+        vp = list(viewport())
+    except Exception:
+        vp = []
+    shot_name = 'captcha_stop.png' if kind == 'captcha' else 'stop_%s.png' % kind
+    try:
+        screenshot().save(os.path.join(HERE, shot_name))
     except Exception as e:
-        log('captcha screenshot failed', repr(e))
+        log('停止截圖失敗', repr(e))
+        shot_name = None
+    record = {
+        'time': stamp,
+        'kind': kind,
+        'reason': reason,
+        'url': url,
+        'title': title,
+        'viewport': vp,
+        'battles_done': BATTLES_DONE,
+        'cooldown': {k: CFG[k] for k in ('max3_rest', 'list_wait', 'battle_turn_wait')},
+        'screenshot': shot_name,
+        'recent_actions': trail_snapshot(20),
+    }
+    if extra:
+        record.update(extra)
+    json_name = 'captcha_stop.json' if kind == 'captcha' else 'stop_%s.json' % kind
+    try:
+        with open(os.path.join(HERE, json_name), 'w', encoding='utf-8') as f:
+            json.dump(record, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        log('寫入停止記錄失敗', repr(e))
+        json_name = None
+    log('！' * 24)
+    log('！！ 安全停止（%s）：%s' % (kind, reason))
+    log('！！ 時間 %s' % stamp)
+    log('！！ 網址 %s' % (url or '?'))
+    log('！！ 現場 %s / %s' % (shot_name or '(截圖失敗)', json_name or '(記錄失敗)'))
+    log('！' * 24)
+    _notify('%s\n%s' % (reason, url or ''))
+    return record
+
+
+def handle_captcha_stop(reason='Access Verification 出現'):
+    """向後相容的入口；實際工作交給 stop_and_capture。"""
+    return stop_and_capture(reason, kind='captcha')
 
 
 def read_text():
     txt = evaluate('document.body ? document.body.innerText : ""') or ''
     if captcha_present(txt):
-        raise CaptchaDetected('Access Verification')
+        raise CaptchaDetected('Access Verification：%r' % txt[:80])
     return txt
 
 
@@ -269,38 +447,65 @@ def turn_sim(img):
     return float((a * REF_NORM).mean())
 
 
-# 戰鬥畫面狀態：全部由 DOM 讀取，不靠看圖
-# - #js-turn-num-count 裡面的 num-infoN 就是現在第幾回合（實測 TURN1 -> num-info1，TURN2 -> num-info2）
-# - .btn-auto 出現 = 戰鬥畫面已經收到指令（可以點擊 FULL）
-BATTLE_JS = """
+# 畫面狀態：一次 probe 就把「回合、FULL 是否出現、有沒有彈窗、是不是結算頁、
+# 有沒有驗證跡象」全部拿回來（小 payload）。
+#
+# 為什麼要合併：舊版這一圈每輪打兩次 Runtime.evaluate（一次整頁 innerText、
+# 一次讀回合），每輪間隔 0.4~0.7 秒、最多跑 90 秒 —— 單場戰鬥約 600 次
+# round-trip，而且一半是把整頁 innerText 序列化過 WebSocket。現在一輪只打一次。
+#
+# - #js-turn-num-count 裡的 num-infoN = 現在第幾回合（TURN1 -> num-info1）
+# - .btn-auto 可見 = 戰鬥畫面已經可以出招
+# - .btn-usual-ok 可見 = 有彈窗，這時候才值得去做昂貴的 innerText 讀取
+PROBE_JS = """
 (() => {
-  const q = s => document.querySelector(s);
+  const vis = function (el) {
+    if (!el) return false;
+    const st = getComputedStyle(el);
+    if (st.display === 'none' || st.visibility === 'hidden') return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 1 && r.height > 1;
+  };
   const digits = Array.prototype.map.call(
       document.querySelectorAll('#js-turn-num-count > div'), function (e) {
         const m = /num-info(\\d)/.exec(e.className || '');
         return m ? m[1] : '';
       }).join('');
-  const btn = q(__AUTO_SEL__);
-  let ready = false;
-  if (btn) {
-    const st = getComputedStyle(btn);
-    ready = st.display !== 'none' && st.visibility !== 'hidden';
-  }
+  const frames = [];
+  try {
+    Array.prototype.forEach.call(document.querySelectorAll('iframe'), function (f) {
+      try { frames.push(String(f.src || '')); } catch (e) { frames.push(''); }
+    });
+  } catch (e) {}
+  const marks = [];
+  try {
+    __MARK_SELS__.forEach(function (s) {
+      try { if (document.querySelector(s)) marks.push(s); } catch (e) {}
+    });
+  } catch (e) {}
   return {
     turn: digits || null,
-    ready: ready,
-    boss_hp: (q('.txt-gauge-value') || {}).textContent || null,
-    in_battle: !!(q('.cnt-raid') || q('.prt-command')),
+    ready: vis(document.querySelector(__AUTO_SEL__)),
+    dialog: vis(document.querySelector(__OK_SEL__)),
+    result: String(document.URL).indexOf('result_multi') >= 0,
+    url: String(document.URL),
+    frames: frames,
+    marks: marks
   };
 })()
 """.strip()
 
 
 def battle_state():
+    """一次 CDP 呼叫拿到所有畫面狀態；讀不到回傳 {}。"""
+    js = (PROBE_JS
+          .replace('__MARK_SELS__', _jstr(list(CHALLENGE_MARK_SELS)))
+          .replace('__AUTO_SEL__', _jstr(CFG['full_attack_sel']))
+          .replace('__OK_SEL__', _jstr(CFG['ok_sel'])))
     try:
-        return evaluate(BATTLE_JS.replace('__AUTO_SEL__', _jstr(CFG['full_attack_sel']))) or {}
+        return evaluate(js) or {}
     except Exception as e:
-        log('讀戰鬥狀態失敗', repr(e))
+        log('讀畫面狀態失敗', repr(e))
         return {}
 
 
@@ -309,39 +514,57 @@ def turn_number(state=None):
     st = state if state is not None else battle_state()
     try:
         return int(st.get('turn'))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, AttributeError):
         return None
 
 
 def wait_battle_ready(timeout=45.0):
-    """等戰鬥畫面出現 FULL 按鈕（＝可以輸入指令），順便取得回合數。"""
+    """等戰鬥畫面出現 FULL 按鈕（＝可以輸入指令），順便取得回合數。
+
+    一次 probe 就同時拿到回合／ready／驗證跡象，不再每輪多打一次 innerText。
+    間隔從 poll_min 開始退避到 poll_max。
+    """
     deadline = time.time() + timeout
-    while time.time() < deadline:
+    interval = CFG['poll_min']
+    while True:
         st = battle_state()
+        check_challenge(st)              # 驗證頁要立刻停，不能當成「還沒 ready」空轉
         if st.get('ready') and turn_number(st) is not None:
             return st
-        time.sleep(0.5)
-    return None
+        now = time.time()
+        if now >= deadline:
+            return None
+        time.sleep(min(interval, max(0.05, deadline - now)))
+        interval = min(interval * CFG['poll_growth'], CFG['poll_max'])
+
+
+def document_token():
+    """這個 document 的身分；換頁／reload 之後一定會變。讀不到就回傳 None。
+
+    用 `performance.timeOrigin`（這個 document 開始導覽的時間戳）。它是唯讀的，
+    所以不需要往頁面寫任何東西 —— 不必像以前那樣在 window 上掛一個
+    `__gbfReloadMark`，也就不會污染遊戲自己的全域命名空間、或跟它撞名。
+    """
+    try:
+        return evaluate('performance.timeOrigin')
+    except Exception:
+        return None
 
 
 def reload_and_wait_battle(timeout=45.0):
     """reload 之後要等**新 document** 真的載入了，否則會點擊到舊 DOM（點不到 FULL）。
 
-    做法：reload 前設定一個 window 變數，reload 後見到它消失就代表新 document 已經到達。
+    做法：reload 前記下 `performance.timeOrigin`，reload 後見到它變了就是新 document。
     """
-    try:
-        evaluate('window.__gbfReloadMark = 1')
-    except Exception:
-        pass
+    before = document_token()
     reload('battle reset')
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        time.sleep(0.4)
-        try:
-            if evaluate('window.__gbfReloadMark === undefined') is True:
+    if before is not None:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            time.sleep(0.4)
+            now = document_token()
+            if now is not None and now != before:
                 break
-        except Exception:
-            pass
     return wait_battle_ready(timeout)
 
 
@@ -381,7 +604,7 @@ def mouse_move(tx, ty):
     _MOUSE[0], _MOUSE[1] = tx, ty
 
 
-def click_viewport(tx, ty, jit=4):
+def click_viewport(tx, ty, jit=4, label=None):
     """viewport CSS 座標 click 一下。不需要 foreground，不會搶你的游標。"""
     if not is_gbf_page():
         log('！現在不是 GBF 分頁 -> 不點擊')
@@ -400,34 +623,80 @@ def click_viewport(tx, ty, jit=4):
     time.sleep(rnd(0.03, 0.08))
     _dispatch('mouseReleased', tx, ty, 0, 'left', 1)
     time.sleep(rnd(0.02, 0.06))
+    note('click', what=label or 'xy', x=tx, y=ty)
     return True
 
 
+# 共用：「這個元素真的看得到／點得到嗎？」
+#
+# 只看 getBoundingClientRect() 的尺寸是不夠的 —— 被遮罩蓋住、opacity:0、
+# pointer-events:none、或躲在 aria-hidden / inert 子樹裡的元素一樣有尺寸，
+# 但點下去會落到別的元素上（或什麼都點不到）。那會讓腳本卡在重試迴圈，
+# 或是點到不該點的東西。
+#
+# __visible   ：只做樣式／語意檢查，不需要在視窗內 —— 列表掃描用這個，
+#               因為候選卡片本來就可能還在畫面外（要靠捲動才進得來）。
+# __interactable：__visible 再加上 hit-test，確認中心點真的會打到它。
+#               只用於「馬上要按下去」的目標。
+INTERACTABLE_JS = """
+const __visible = function (el) {
+  if (!el || el.nodeType !== 1) return false;
+  const r = el.getBoundingClientRect();
+  if (r.width < 2 || r.height < 2) return false;
+  const st = getComputedStyle(el);
+  if (st.display === 'none' || st.visibility === 'hidden') return false;
+  if (st.pointerEvents === 'none') return false;
+  if (parseFloat(st.opacity === '' ? '1' : st.opacity) <= 0.1) return false;
+  for (let p = el; p && p.nodeType === 1; p = p.parentElement) {
+    if (p.getAttribute('aria-hidden') === 'true') return false;
+    if (p.hasAttribute('inert')) return false;
+  }
+  return true;
+};
+const __interactable = function (el) {
+  if (!__visible(el)) return false;
+  const r = el.getBoundingClientRect();
+  const cx = Math.round(r.left + r.width / 2);
+  const cy = Math.round(r.top + r.height / 2);
+  if (cx < 0 || cy < 0 || cx > window.innerWidth || cy > window.innerHeight) return false;
+  let hit = null;
+  try { hit = document.elementFromPoint(cx, cy); } catch (e) { return true; }
+  if (!hit) return true;          // 問不到就別擋，寧可放行也不要誤殺
+  // 中心點最上層必須是它自己或它的子孫；被兄弟節點蓋住就代表點不到
+  return hit === el || el.contains(hit);
+};
+""".strip()
+
 FIND_JS = """
 (() => {
+  __HELPERS__
   const want = __WANT__;
   const nodes = document.querySelectorAll('a,button,input,div,span,li,p,label');
   let best = null, bestArea = Infinity;
   for (const el of nodes) {
     if ((el.textContent || '').trim() !== want) continue;
     const r = el.getBoundingClientRect();
-    if (r.width <= 1 || r.height <= 1) continue;
     if (r.bottom < 0 || r.top > window.innerHeight) continue;
+    if (!__interactable(el)) continue;
     const area = r.width * r.height;
-    if (area < bestArea) { bestArea = area; best = r; }
+    if (area < bestArea) {
+      bestArea = area;
+      best = {x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2)};
+    }
   }
-  if (!best) return null;
-  return {x: Math.round(best.left + best.width / 2), y: Math.round(best.top + best.height / 2)};
+  return best;
 })()
 """.strip()
 
 POINT_JS = """
 (() => {
+  __HELPERS__
   const el = document.querySelector(__SEL__);
   if (!el) return null;
+  if (el.getBoundingClientRect().bottom < 0) return null;
+  if (el.getBoundingClientRect().top > window.innerHeight) return null;
+  if (!__interactable(el)) return null;
   const r = el.getBoundingClientRect();
-  if (r.width < 2 || r.height < 2) return null;
-  if (r.bottom < 0 || r.top > window.innerHeight) return null;
   return {x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2)};
 })()
 """.strip()
@@ -436,23 +705,23 @@ POINT_JS = """
 def click_text(name, jit=2):
     """用文字找按鈕，再用真 CDP click 點擊（不使用 element.click()，避免 isTrusted=false）。"""
     try:
-        point = evaluate(FIND_JS.replace('__WANT__', _jstr(name)))
+        point = evaluate(_js(FIND_JS, want=name))
     except Exception as e:
         log('click_text 找不到', name, repr(e))
         return False
     if not point:
         log('click_text：畫面沒有「%s」' % name)
         return False
-    return click_viewport(int(point['x']), int(point['y']), jit)
+    return click_viewport(int(point['x']), int(point['y']), jit, label='text:%s' % name)
 
 
 def click_sel(selector, jit=3):
     """用 CSS selector 找按鈕再點擊（不靠座標）。"""
-    point = evaluate(POINT_JS.replace('__SEL__', _jstr(selector)))
+    point = evaluate(_js(POINT_JS, sel=selector))
     if not point:
         log('click_sel：找不到 %s' % selector)
         return False
-    return click_viewport(int(point['x']), int(point['y']), jit)
+    return click_viewport(int(point['x']), int(point['y']), jit, label='sel:%s' % selector)
 
 
 def click_data_name(name, jit=3):
@@ -497,6 +766,7 @@ def click_full():
 def reload(tag='reload'):
     """等同 F5（用 CDP，不需要前景視窗）。"""
     cdp_call('Page.reload', {'ignoreCache': False}, timeout=25)
+    note('reload', tag=tag)
     log(tag, '-> Page.reload')
     return True
 
@@ -504,12 +774,16 @@ def reload(tag='reload'):
 # ===================== 救援一覧：DOM 讀取／捲動 =====================
 CARDS_JS = """
 (() => {
+  __HELPERS__
   const RAID = __RAID__;
   const out = [];
   const cards = document.querySelectorAll(__CARD_SEL__);
   for (let i = 0; i < cards.length; i++) {
     const c = cards[i], r = c.getBoundingClientRect();
     if (r.width < 40 || r.height < 30) continue;
+    // 看不到的卡片不要當成候選：選中了卻點不到，會讓主迴圈一直重選同一張。
+    // （這裡只用 __visible，因為候選本來就可能還在畫面外，要靠捲動才進得來。）
+    if (!__visible(c)) continue;
     const q = (s) => { const e = c.querySelector(s); return e ? (e.textContent || '').trim() : ''; };
     const name = q('.txt-raid-name');
     if (RAID && name.indexOf(RAID) < 0) continue;
@@ -548,6 +822,7 @@ SCROLL_JS = """
 
 CARD_POINT_JS = """
 (() => {
+  __HELPERS__
   const cards = document.querySelectorAll(__CARD_SEL__);
   const c = cards[__I__];
   if (!c) return null;
@@ -555,13 +830,14 @@ CARD_POINT_JS = """
   const g = c.querySelector(__GAUGE__) || c;
   const r = g.getBoundingClientRect();
   if (r.bottom < 4 || r.top > window.innerHeight - 4) return null;
+  if (!__interactable(g)) return null;
   return {x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2)};
 })()
 """.strip()
 
 
 def _js(template, **kw):
-    out = template
+    out = template.replace('__HELPERS__', INTERACTABLE_JS)
     for key, value in kw.items():
         out = out.replace('__%s__' % key.upper(), json.dumps(value, ensure_ascii=False))
     return out
@@ -726,12 +1002,14 @@ def handle_result_screen(txt):
 
 UNCLAIMED_ITEM_JS = """
 (() => {
+  __HELPERS__
   const els = document.querySelectorAll('.btn-multi-raid.lis-raid');
   if (!els.length) return null;
   const e = els[0];
   e.scrollIntoView({block: 'center'});
   const r = e.getBoundingClientRect();
   if (r.width < 40 || r.height < 20) return null;
+  if (!__interactable(e)) return null;
   return {x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2),
           n: els.length, t: (e.textContent || '').trim().replace(/\\s+/g, ' ').slice(0, 34)};
 })()
@@ -753,7 +1031,7 @@ def clear_unclaimed(max_items=None):
             if page_url() != CFG['unclaimed_url']:
                 cdp_call('Page.navigate', {'url': CFG['unclaimed_url']}, timeout=30)
                 time.sleep(rnd(2.5, 3.5))
-            item = evaluate(UNCLAIMED_ITEM_JS)
+            item = evaluate(_js(UNCLAIMED_ITEM_JS))
         except CaptchaDetected:
             raise
         except Exception as e:
@@ -805,6 +1083,7 @@ def return_to_list(skip_result=False):
         try:
             if page_url() != LIST_URL:
                 cdp_call('Page.navigate', {'url': LIST_URL}, timeout=30)
+                note('navigate', url=LIST_URL)
             else:
                 reload('already on list url')
         except Exception as e:
@@ -827,18 +1106,36 @@ def return_to_list(skip_result=False):
 
 # ===================== 主流程 =====================
 def run(dry=False):
-    global LIST_URL
+    global LIST_URL, BATTLES_DONE
     non_list_streak = 0
-    battles_done = 0
+    error_streak = 0
+    offpage_streak = 0
+    rebind_fail_streak = 0
     while True:
         try:
+            if STOPPED:
+                return
             if TAB is None or TAB.closed:
                 bind(PORT, TARGET_ID)
             if not is_gbf_page():
-                log('！現在不是 GBF 分頁（標題／URL 不對）-> 暫停')
+                offpage_streak += 1
+                log('！現在不是 GBF 分頁（標題／URL 不對）-> 暫停 %d/%d'
+                    % (offpage_streak, CFG['max_consecutive_offpage']))
+                # 先確認是不是驗證頁：是就立刻停，不要當成暫時性問題無限空轉
+                try:
+                    check_challenge(battle_state())
+                except CaptchaDetected as e:
+                    stop_and_capture('分頁不是 GBF，且偵測到驗證跡象：%s' % e, kind='captcha')
+                    return
+                if offpage_streak >= CFG['max_consecutive_offpage']:
+                    stop_and_capture(
+                        '連續 %d 次不是 GBF 分頁（可能被登出或被導向其他頁面）' % offpage_streak,
+                        kind='offpage')
+                    return
                 time.sleep(CFG['tab_rebind_wait'])
                 bind(PORT, TARGET_ID)
                 continue
+            offpage_streak = 0
             if dry:
                 scroll_top()          # 捲回頂端再讀（純 JS，不會移動到滑鼠）
                 time.sleep(rnd(0.2, 0.4))
@@ -853,8 +1150,8 @@ def run(dry=False):
                 img = screenshot()
                 log('turn_sim', round(turn_sim(img), 3))
                 log('is_list_screen', is_list_screen(txt))
-                log('refresh at', evaluate(POINT_JS.replace('__SEL__', _jstr(CFG['refresh_sel']))))
-                log('preset4 at', evaluate(POINT_JS.replace('__SEL__', _jstr(CFG['preset_sel']))))
+                log('refresh at', evaluate(_js(POINT_JS, sel=CFG['refresh_sel'])))
+                log('preset4 at', evaluate(_js(POINT_JS, sel=CFG['preset_sel'])))
                 img.save(os.path.join(HERE, '_page.png'))
                 log('screenshot saved: _page.png', img.size)
                 return
@@ -892,6 +1189,7 @@ def run(dry=False):
                 time.sleep(rnd(0.5, 2.0))
                 continue
             non_list_streak = 0
+            error_streak = 0            # 確認還好好的在列表頁 -> 斷路器歸零
             if CFG['raid'] not in txt:
                 log('list is not on 設定4 -> click 設定4')
                 if not click_sel(CFG['preset_sel']):
@@ -1009,52 +1307,78 @@ def run(dry=False):
             broke = False
             to_list = True
             deadline = time.time() + CFG['battle_turn_wait']
-            while time.time() < deadline:
-                time.sleep(rnd(0.4, 0.7))
-                txt = read_text()
-                if dismiss_ended_dialog(txt):
-                    broke = True
-                    break
-                if is_max3_dialog(txt):
-                    dismiss_max3_dialog(txt)
-                    broke = True
-                    to_list = False
-                    break
-                if is_result_screen(txt):
-                    log('勝利／結算畫面 -> 走完它')
-                    handle_result_screen(txt)
-                    broke = True
-                    to_list = False
-                    break
-                t2 = turn_number()
+            interval = CFG['poll_min']
+            polls = 0
+            text_reads = 0
+            while True:
+                polls += 1
+                st = battle_state()
+                check_challenge(st)
+                # 只有 probe 說「畫面跳出東西」或每 text_every 輪，才做昂貴的 innerText
+                if bool(st.get('dialog')) or bool(st.get('result')) \
+                        or polls % CFG['text_every'] == 0:
+                    text_reads += 1
+                    txt = read_text()
+                    if dismiss_ended_dialog(txt):
+                        broke = True
+                        break
+                    if is_max3_dialog(txt):
+                        dismiss_max3_dialog(txt)
+                        broke = True
+                        to_list = False
+                        break
+                    if is_result_screen(txt, st.get('url')):
+                        log('勝利／結算畫面 -> 走完它')
+                        handle_result_screen(txt)
+                        broke = True
+                        to_list = False
+                        break
+                t2 = turn_number(st)
                 if t2 is not None and turn0 is not None and t2 != turn0:
                     log('TURN %s -> %s（回合已轉換）' % (turn0, t2))
                     broke = True
                     break
+                now = time.time()
+                if now >= deadline:
+                    break
+                time.sleep(min(interval, max(0.05, deadline - now)))
+                interval = min(interval * CFG['poll_growth'], CFG['poll_max'])
+            log('本場輪詢 %d 次（其中 innerText %d 次）' % (polls, text_reads))
             if not broke:
                 log('等了 %.0fs 仍未見回合轉換／結算 -> 照樣返回列表' % CFG['battle_turn_wait'])
             if to_list:
                 return_to_list()
-            battles_done += 1
-            if CFG['unclaimed_every'] and battles_done % CFG['unclaimed_every'] == 0:
-                log('打了 %d 場 -> 順便清未確認バトル（5 件以上會封鎖參戰）' % battles_done)
+            BATTLES_DONE += 1
+            if CFG['unclaimed_every'] and BATTLES_DONE % CFG['unclaimed_every'] == 0:
+                log('打了 %d 場 -> 順便清未確認バトル（5 件以上會封鎖參戰）' % BATTLES_DONE)
                 clear_unclaimed()
         except KeyboardInterrupt:
             print('STOP')
             break
-        except CaptchaDetected:
-            handle_captcha_stop()
+        except CaptchaDetected as e:
+            stop_and_capture('偵測到 CAPTCHA／Access Verification：%s' % e, kind='captcha')
             return
         except TabLost as e:
             log('！GBF 分頁連線有問題 -> 重新連線', repr(e))
             time.sleep(rnd(0.5, 1.5))
             try:
                 bind(PORT, TARGET_ID)
+                rebind_fail_streak = 0
             except Exception as e2:
-                log('重新連線失敗', repr(e2))
+                rebind_fail_streak += 1
+                log('重新連線失敗 (%d/%d)'
+                    % (rebind_fail_streak, CFG['max_consecutive_rebind']), repr(e2))
+                if rebind_fail_streak >= CFG['max_consecutive_rebind']:
+                    stop_and_capture('CDP 重新連線連續失敗 %d 次' % rebind_fail_streak,
+                                     kind='disconnect')
+                    return
                 time.sleep(CFG['tab_rebind_wait'])
         except Exception as e:
-            log('ERR', repr(e))
+            error_streak += 1
+            log('ERR (%d/%d)' % (error_streak, CFG['max_consecutive_errors']), repr(e))
+            if error_streak >= CFG['max_consecutive_errors']:
+                stop_and_capture('連續 %d 次未預期錯誤：%r' % (error_streak, e), kind='error')
+                return
             time.sleep(rnd(0.5, 2.0))
 
 
@@ -1130,8 +1454,47 @@ def ensure_chrome(args):
     return port
 
 
+def shutdown():
+    """先斷 WebSocket，再收拾「本次啟動」的 Chrome。
+
+    沿用既有 debug Chrome 的情況（--port、或偵測到同 profile 已經開著）不會動它，
+    所以 .debug_port 的沿用流程不受影響。--keep-chrome 可以完全跳過清理。
+    """
+    global TAB
+    if TAB is not None:
+        try:
+            TAB.close()
+        except Exception:
+            pass
+        TAB = None
+    if KEEP_CHROME:
+        log('--keep-chrome：保留 debug Chrome（port %s）不關閉' % PORT)
+        return
+    try:
+        if cdp.kill_launched_chrome():
+            log('已關閉本次啟動的 Chrome（port %s）' % PORT)
+        else:
+            log('沒有需要關閉的 Chrome（沿用既有的 instance）')
+    except Exception as e:
+        log('關閉 Chrome 失敗', repr(e))
+
+
+def install_signal_handlers():
+    """SIGTERM／SIGBREAK 也要能走到 finally，不然 Chrome 會變孤兒。"""
+    def _handler(signum, frame):
+        raise SystemExit(0)
+    for name in ('SIGTERM', 'SIGBREAK', 'SIGHUP'):
+        sig = getattr(signal, name, None)
+        if sig is None:
+            continue
+        try:
+            signal.signal(sig, _handler)
+        except Exception:
+            pass
+
+
 def main():
-    global PORT, LIST_URL, TARGET_ID
+    global PORT, LIST_URL, TARGET_ID, KEEP_CHROME
     parser = argparse.ArgumentParser(description='GBF 自動刷本（CDP 版：不搶滑鼠、不搶 foreground）')
     parser.add_argument('--port', type=int, help='連線到已經開著的 debug port（不開新 Chrome）')
     parser.add_argument('--chrome', help='chrome.exe 路徑')
@@ -1143,48 +1506,64 @@ def main():
     parser.add_argument('--dry', action='store_true', help='只讀畫面印狀態，不送任何輸入')
     parser.add_argument('--check', action='store_true', help='只列出 Chrome 分頁然後離開')
     parser.add_argument('--no-cleanup', action='store_true', help='開場不清未確認バトル')
+    parser.add_argument('--keep-chrome', action='store_true',
+                        help='結束時保留 debug Chrome（預設只關閉「本次啟動」的那一個）')
+    parser.add_argument('--notify', action='store_true',
+                        help='安全停止時額外跳 MessageBox 通知（預設只有音效＋console）')
     args = parser.parse_args()
+
+    KEEP_CHROME = args.keep_chrome
+    CFG['notify_popup'] = bool(args.notify)
+    install_signal_handlers()
 
     port = ensure_chrome(args)
     PORT = port
 
     if args.check:
-        for t in cdp.list_targets(port):
-            print('%-8s %s | %s' % (t.get('type'), (t.get('title') or '')[:40], (t.get('url') or '')[:70]))
+        try:
+            for t in cdp.list_targets(port):
+                print('%-8s %s | %s'
+                      % (t.get('type'), (t.get('title') or '')[:40], (t.get('url') or '')[:70]))
+        finally:
+            shutdown()
         return
 
     bind(port)
     log('connected target', TARGET_ID, page_title(), page_url())
 
-    profile = args.profile_dir or os.path.join(HERE, 'chrome-profile')
-    if args.list_url:
-        LIST_URL = args.list_url
-    if not LIST_URL:
-        LIST_URL = cdp.find_bookmark_url('本', profile)
-        if LIST_URL:
-            log('列表 URL（書籤「本」）', LIST_URL)
-    if not LIST_URL:
-        try:
-            if is_list_screen(read_text()):
-                LIST_URL = page_url()
-                log('列表 URL（啟動時那頁）', LIST_URL)
-        except Exception:
-            pass
-
-    if not args.no_cleanup and not args.dry:
-        try:
-            clear_unclaimed()
-        except CaptchaDetected:
-            handle_captcha_stop()
-            return
-        except Exception as e:
-            log('開場清未確認バトル失敗', repr(e))
-
+    # 整段包在 try/finally：任何提早 return 都要經過 shutdown()，
+    # 不然會留下沒斷的 WebSocket 或沒收掉的 Chrome。
     try:
+        profile = args.profile_dir or os.path.join(HERE, 'chrome-profile')
+        if args.list_url:
+            LIST_URL = args.list_url
+        if not LIST_URL:
+            LIST_URL = cdp.find_bookmark_url('本', profile)
+            if LIST_URL:
+                log('列表 URL（書籤「本」）', LIST_URL)
+        if not LIST_URL:
+            try:
+                if is_list_screen(read_text()):
+                    LIST_URL = page_url()
+                    log('列表 URL（啟動時那頁）', LIST_URL)
+            except CaptchaDetected as e:
+                stop_and_capture('啟動時偵測到驗證頁：%s' % e, kind='captcha')
+                return
+            except Exception:
+                pass
+
+        if not args.no_cleanup and not args.dry:
+            try:
+                clear_unclaimed()
+            except CaptchaDetected as e:
+                stop_and_capture('開場清理未確認バトル時偵測到驗證頁：%s' % e, kind='captcha')
+                return
+            except Exception as e:
+                log('開場清未確認バトル失敗', repr(e))
+
         run(dry=args.dry)
     finally:
-        if TAB is not None:
-            TAB.close()
+        shutdown()
 
 
 if __name__ == '__main__':

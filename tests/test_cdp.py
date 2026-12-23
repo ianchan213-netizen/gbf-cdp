@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import socket
 import struct
 import sys
@@ -21,6 +22,8 @@ import threading
 import time
 import unittest
 from unittest import mock
+
+from PIL import Image
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
@@ -306,9 +309,12 @@ class FakeTab(object):
         self.expressions = []
         self.sent = []
         self.closed = False
+        self.time_origin = 1000.0      # 換 document 時要變（見 send('Page.reload')）
 
     def evaluate(self, expression, timeout=None):
         self.expressions.append(expression)
+        if 'performance.timeOrigin' in expression:
+            return self.time_origin
         if 'location.href' in expression:
             return self.url
         if 'document.title' in expression:
@@ -329,12 +335,12 @@ class FakeTab(object):
                 if key in expression:
                     return value
             return None
-        if '__gbfReloadMark' in expression:
-            return True
         return None
 
     def send(self, method, params=None, timeout=None):
         self.sent.append((method, params))
+        if method == 'Page.reload':
+            self.time_origin += 1.0    # reload = 新 document
         return {}
 
     def close(self):
@@ -439,12 +445,12 @@ class GameLogicTests(unittest.TestCase):
 
     def test_wait_battle_ready_times_out_without_full_button(self):
         g.TAB = FakeTab(battle={'turn': '1', 'ready': False})
-        with mock.patch.object(g.time, 'sleep'):
-            g.time.time = mock.Mock(side_effect=[0, 1, 2, 100])
-            try:
-                self.assertIsNone(g.wait_battle_ready(timeout=10))
-            finally:
-                g.time.time = time.time
+        # 注意：g.time 就是 time 模組本身，所以一定要用 patch.object 讓它自己還原。
+        # （以前寫 `g.time.time = mock.Mock(...)` + `finally: g.time.time = time.time`
+        #   的話，finally 讀到的 `time.time` 已經是那個 mock，等於沒還原。）
+        with mock.patch.object(g.time, 'sleep'), \
+             mock.patch.object(g.time, 'time', side_effect=[0, 1, 2, 100]):
+            self.assertIsNone(g.wait_battle_ready(timeout=10))
 
     # ---- 彈窗 ----
     def test_max3_dialog_detected_even_when_list_text_is_present(self):
@@ -513,6 +519,375 @@ class GameLogicTests(unittest.TestCase):
              mock.patch.object(g, 'click_data_name', return_value=True), \
              mock.patch.object(g.time, 'sleep'):
             self.assertEqual(g.clear_unclaimed(), 2)
+
+
+# ===================== 驗證頁偵測（多條件，不只看文字） =====================
+class ChallengeDetectionTests(unittest.TestCase):
+    def setUp(self):
+        self._tab = g.TAB
+
+    def tearDown(self):
+        g.TAB = self._tab
+
+    def test_captcha_markers_cover_common_variants(self):
+        for txt in ('Access Verification', 'Enter the verification below.',
+                    'Just a moment...', 'Checking your browser before accessing',
+                    'Verify you are human', 'hCaptcha', 'cf-challenge',
+                    'ロボットではありません', '請完成驗證', '驗證碼'):
+            self.assertTrue(g.captcha_present(txt), '應該要抓到：%r' % txt)
+        self.assertFalse(g.captcha_present(LIST_TXT))
+        self.assertFalse(g.captcha_present(''))
+        self.assertFalse(g.captcha_present(None))
+
+    def test_challenge_signals_from_url_iframe_and_dom(self):
+        self.assertTrue(g.challenge_signals({'url': 'https://challenges.cloudflare.com/x'}))
+        self.assertEqual(
+            g.challenge_signals({'url': 'https://game.granbluefantasy.jp/#quest/assist'}), [])
+        self.assertTrue(g.challenge_signals({'frames': ['', 'https://x/hcaptcha.js']}))
+        self.assertTrue(g.challenge_signals({'marks': ['[class*=captcha]']}))
+
+    def test_challenge_signals_tolerates_empty_state(self):
+        self.assertEqual(g.challenge_signals(None), [])
+        self.assertEqual(g.challenge_signals({}), [])
+
+    def test_check_challenge_raises_on_signal_and_is_silent_otherwise(self):
+        with self.assertRaises(g.CaptchaDetected):
+            g.check_challenge({'url': 'https://www.recaptcha.net/recaptcha/api.js'})
+        with self.assertRaises(g.CaptchaDetected):
+            g.check_challenge({'marks': ['.g-recaptcha']})
+        self.assertEqual(g.check_challenge({}), [])
+        self.assertEqual(g.check_challenge(None), [])
+
+    def test_probe_is_a_single_call_with_no_leftover_placeholders(self):
+        tab = FakeTab(battle={'turn': '3', 'ready': True})
+        g.TAB = tab
+        state = g.battle_state()
+        self.assertEqual(state.get('turn'), '3')
+        self.assertEqual(len(tab.expressions), 1, '一次 battle_state 只能打一次 evaluate')
+        expr = tab.expressions[0]
+        for token in ('__MARK_SELS__', '__AUTO_SEL__', '__OK_SEL__'):
+            self.assertNotIn(token, expr, 'placeholder 沒有被替換掉：%s' % token)
+        self.assertIn('num-info', expr)
+
+    def test_wait_battle_ready_stops_immediately_on_challenge(self):
+        g.TAB = FakeTab(battle={'turn': '1', 'ready': False,
+                                'url': 'https://challenges.cloudflare.com/turnstile'})
+        with mock.patch.object(g.time, 'sleep'):
+            with self.assertRaises(g.CaptchaDetected):
+                g.wait_battle_ready(timeout=10)
+
+
+# ===================== 安全停止 / 現場留存 =====================
+class StopCaptureTests(unittest.TestCase):
+    def setUp(self):
+        self._tab = g.TAB
+        self._here = g.HERE
+        self._stopped = g.STOPPED
+        self.tmp = tempfile.mkdtemp(prefix='gbf-stop-test-')
+        g.HERE = self.tmp
+        g.STOPPED = False
+        g.TRAIL.clear()
+
+    def tearDown(self):
+        g.TAB = self._tab
+        g.HERE = self._here
+        g.STOPPED = self._stopped
+        g.TRAIL.clear()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _stop(self, kind='captcha', reason='測試原因'):
+        img = Image.new('RGB', (8, 8))
+        with mock.patch.object(g, 'screenshot', return_value=img), \
+             mock.patch.object(g, 'page_url',
+                               return_value='https://game.granbluefantasy.jp/#x'), \
+             mock.patch.object(g, 'page_title', return_value='グランブルーファンタジー'), \
+             mock.patch.object(g, 'viewport', return_value=(646, 972)), \
+             mock.patch.object(g, 'log'), \
+             mock.patch.object(g, '_notify') as notify:
+            record = g.stop_and_capture(reason, kind=kind)
+        return record, notify
+
+    def test_stop_writes_screenshot_and_json_with_full_context(self):
+        g.TAB = FakeTab()
+        g.note('click', what='sel:.btn-search-refresh', x=502, y=297)
+        record, notify = self._stop()
+
+        self.assertTrue(g.STOPPED, '停止後 STOPPED 一定要是 True')
+        self.assertEqual(record['kind'], 'captcha')
+        self.assertEqual(record['reason'], '測試原因')
+        self.assertEqual(record['url'], 'https://game.granbluefantasy.jp/#x')
+        self.assertEqual(record['viewport'], [646, 972])
+        self.assertIn('cooldown', record)
+        self.assertTrue(any(a['a'] == 'click' for a in record['recent_actions']),
+                        '最近動作摘要要含剛剛那個 click')
+        self.assertTrue(os.path.isfile(os.path.join(self.tmp, 'captcha_stop.png')))
+        json_path = os.path.join(self.tmp, 'captcha_stop.json')
+        self.assertTrue(os.path.isfile(json_path))
+        with open(json_path, 'r', encoding='utf-8') as f:
+            on_disk = json.load(f)
+        self.assertEqual(on_disk['reason'], '測試原因')
+        self.assertTrue(on_disk['time'])
+        notify.assert_called_once()
+
+    def test_non_captcha_kinds_get_their_own_filenames(self):
+        g.TAB = FakeTab()
+        self._stop(kind='offpage', reason='被登出')
+        self.assertTrue(os.path.isfile(os.path.join(self.tmp, 'stop_offpage.json')))
+        self.assertTrue(os.path.isfile(os.path.join(self.tmp, 'stop_offpage.png')))
+        self.assertFalse(os.path.isfile(os.path.join(self.tmp, 'captcha_stop.json')))
+
+    def test_stop_survives_dead_connection(self):
+        """連截圖都失敗時，記錄還是要寫出來（不然就查不到原因了）。"""
+        g.TAB = FakeTab()
+        with mock.patch.object(g, 'screenshot', side_effect=RuntimeError('CDP 斷了')), \
+             mock.patch.object(g, 'page_url', side_effect=RuntimeError('CDP 斷了')), \
+             mock.patch.object(g, 'page_title', side_effect=RuntimeError('CDP 斷了')), \
+             mock.patch.object(g, 'viewport', side_effect=RuntimeError('CDP 斷了')), \
+             mock.patch.object(g, 'log'), mock.patch.object(g, '_notify'):
+            record = g.stop_and_capture('連線掛了', kind='disconnect')
+        self.assertIsNone(record['screenshot'])
+        self.assertEqual(record['reason'], '連線掛了')
+        self.assertTrue(os.path.isfile(os.path.join(self.tmp, 'stop_disconnect.json')))
+
+    def test_handle_captcha_stop_is_still_a_valid_entry_point(self):
+        g.TAB = FakeTab()
+        img = Image.new('RGB', (8, 8))
+        with mock.patch.object(g, 'screenshot', return_value=img), \
+             mock.patch.object(g, 'page_url', return_value='u'), \
+             mock.patch.object(g, 'page_title', return_value='t'), \
+             mock.patch.object(g, 'viewport', return_value=(1, 1)), \
+             mock.patch.object(g, 'log'), mock.patch.object(g, '_notify'):
+            record = g.handle_captcha_stop()
+        self.assertEqual(record['kind'], 'captcha')
+
+
+# ===================== 斷路器：不可逆失敗要停，不要無限重試 =====================
+class CircuitBreakerTests(unittest.TestCase):
+    def setUp(self):
+        self._tab = g.TAB
+        self._stopped = g.STOPPED
+        g.TAB = FakeTab()
+        g.STOPPED = False
+
+    def tearDown(self):
+        g.TAB = self._tab
+        g.STOPPED = self._stopped
+
+    def test_run_gives_up_after_consecutive_errors(self):
+        read = mock.Mock(side_effect=RuntimeError('boom'))
+        with mock.patch.object(g, 'bind'), \
+             mock.patch.object(g, 'is_gbf_page', return_value=True), \
+             mock.patch.object(g, 'scroll_top'), \
+             mock.patch.object(g, 'read_text', read), \
+             mock.patch.object(g.time, 'sleep'), \
+             mock.patch.object(g, 'log'), \
+             mock.patch.object(g, 'stop_and_capture') as stop:
+            g.run()
+        self.assertEqual(stop.call_count, 1)
+        self.assertEqual(stop.call_args.kwargs['kind'], 'error')
+        self.assertEqual(read.call_count, g.CFG['max_consecutive_errors'])
+
+    def test_run_gives_up_when_never_on_gbf_page(self):
+        with mock.patch.object(g, 'bind'), \
+             mock.patch.object(g, 'is_gbf_page', return_value=False), \
+             mock.patch.object(g, 'battle_state', return_value={}), \
+             mock.patch.object(g.time, 'sleep'), \
+             mock.patch.object(g, 'log'), \
+             mock.patch.object(g, 'stop_and_capture') as stop:
+            g.run()
+        self.assertEqual(stop.call_count, 1)
+        self.assertEqual(stop.call_args.kwargs['kind'], 'offpage')
+
+    def test_run_gives_up_after_repeated_rebind_failure(self):
+        with mock.patch.object(g, 'is_gbf_page', return_value=True), \
+             mock.patch.object(g, 'scroll_top'), \
+             mock.patch.object(g, 'read_text', side_effect=g.TabLost('gone')), \
+             mock.patch.object(g, 'bind', side_effect=RuntimeError('no chrome')), \
+             mock.patch.object(g.time, 'sleep'), \
+             mock.patch.object(g, 'log'), \
+             mock.patch.object(g, 'stop_and_capture') as stop:
+            g.run()
+        self.assertEqual(stop.call_count, 1)
+        self.assertEqual(stop.call_args.kwargs['kind'], 'disconnect')
+
+    def test_run_returns_immediately_when_already_stopped(self):
+        g.STOPPED = True
+        with mock.patch.object(g, 'bind') as bind, \
+             mock.patch.object(g, 'log'), \
+             mock.patch.object(g, 'stop_and_capture') as stop:
+            g.run()
+        bind.assert_not_called()
+        stop.assert_not_called()
+
+
+# ===================== Chrome 生命週期 =====================
+class ChromeLifecycleTests(unittest.TestCase):
+    def setUp(self):
+        cdp._LAUNCHED['proc'] = None
+
+    def tearDown(self):
+        cdp._LAUNCHED['proc'] = None
+
+    def test_launch_binds_loopback_and_remembers_the_process(self):
+        calls = {}
+
+        class FakePopen(object):
+            pid = 4242
+
+            def __init__(self, args, **kw):
+                calls['args'] = args
+
+            def poll(self):
+                return None
+
+        real = cdp.subprocess.Popen
+        cdp.subprocess.Popen = FakePopen
+        try:
+            proc = cdp.launch_chrome(45678, profile_dir=r'C:\tmp\p',
+                                     chrome=r'C:\chrome.exe', url='https://x/')
+        finally:
+            cdp.subprocess.Popen = real
+        self.assertIn('--remote-debugging-address=127.0.0.1', calls['args'])
+        self.assertIs(proc, cdp._LAUNCHED['proc'])
+
+    def test_never_launched_means_nothing_to_kill(self):
+        self.assertFalse(cdp.kill_launched_chrome())
+
+    def test_already_exited_process_is_not_killed(self):
+        """單一實例交棒給既有 Chrome 時，我們 spawn 的 process 早就結束了。"""
+        class Dead(object):
+            pid = 1
+
+            def poll(self):
+                return 0
+
+        cdp._LAUNCHED['proc'] = Dead()
+        with mock.patch.object(cdp.subprocess, 'run') as run:
+            self.assertFalse(cdp.kill_launched_chrome())
+        run.assert_not_called()
+
+    def test_own_process_tree_is_killed(self):
+        class Alive(object):
+            pid = 999
+
+            def poll(self):
+                return None
+
+            def wait(self, timeout=None):
+                return 0
+
+        cdp._LAUNCHED['proc'] = Alive()
+        with mock.patch.object(cdp.subprocess, 'run') as run:
+            self.assertTrue(cdp.kill_launched_chrome())
+        cmd = run.call_args.args[0]
+        self.assertEqual(cmd[:3], ['taskkill', '/PID', '999'])
+        self.assertIn('/T', cmd)
+        self.assertIsNone(cdp._LAUNCHED['proc'], '殺過之後要清掉參照')
+
+
+# ===================== 只點「真的點得到」的元素 =====================
+class InteractableTargetTests(unittest.TestCase):
+    """R1：點擊目標必須是可見、可互動、且中心點真的打得到它。
+
+    這裡只驗「產生出來的 JS 長什麼樣」（本機沒有 JS runtime，行為驗證在
+    tests/live_probe.py 用真 Chrome 做）。
+    """
+
+    TEMPLATES = (
+        ('FIND_JS', lambda: g._js(g.FIND_JS, want='OK')),
+        ('POINT_JS', lambda: g._js(g.POINT_JS, sel='.btn-auto')),
+        ('CARDS_JS', lambda: g._js(g.CARDS_JS, raid='x', card_sel='div.btn-multi-raid')),
+        ('CARD_POINT_JS', lambda: g._js(g.CARD_POINT_JS, card_sel='div.btn-multi-raid',
+                                        gauge='.prt-raid-gauge', i=0)),
+        ('UNCLAIMED_ITEM_JS', lambda: g._js(g.UNCLAIMED_ITEM_JS)),
+    )
+
+    def test_every_click_template_gets_the_helpers_inlined(self):
+        for name, build in self.TEMPLATES:
+            js = build()
+            self.assertNotIn('__HELPERS__', js, '%s 的 helper 沒被插進去' % name)
+            self.assertIn('__interactable', js, '%s 沒有用 __interactable' % name)
+            self.assertIn('document.elementFromPoint', js, '%s 沒有 hit-test' % name)
+
+    def test_no_placeholder_is_left_unsubstituted(self):
+        for name, build in self.TEMPLATES:
+            js = build()
+            for token in re.findall(r'__[A-Z][A-Z0-9_]*__', js):
+                self.fail('%s 還有沒被替換的 %s' % (name, token))
+
+    def test_helper_checks_the_things_that_make_an_element_unclickable(self):
+        js = g._js(g.POINT_JS, sel='x')
+        for needle in ("getComputedStyle", "st.display === 'none'",
+                       "st.visibility === 'hidden'", "st.pointerEvents === 'none'",
+                       'opacity', "getAttribute('aria-hidden')", "hasAttribute('inert')",
+                       'el.contains(hit)'):
+            self.assertIn(needle, js, 'helper 少了這個檢查：%s' % needle)
+
+    def test_card_scan_uses_style_check_only_not_hit_test(self):
+        """候選卡片可能還在畫面外（要靠捲動才進得來），掃描階段不能做 hit-test。"""
+        js = g._js(g.CARDS_JS, raid='x', card_sel='div.btn-multi-raid')
+        self.assertIn('__visible(c)', js)
+        self.assertNotIn('__interactable(c)', js)
+
+    def test_click_helpers_actually_use_the_js_builder(self):
+        """click_text / click_sel 要走 _js()，不然 __HELPERS__ 不會被換掉。"""
+        tab = FakeTab(points={'data-buton-name': {'x': 410, 'y': 447}})
+        g.TAB = tab
+        try:
+            g.click_data_name('救援依頼一覧へ')
+        finally:
+            g.TAB = self._tab
+        for expr in tab.expressions:
+            self.assertNotIn('__HELPERS__', expr)
+            self.assertNotIn('__SEL__', expr)
+
+    def setUp(self):
+        self._tab = g.TAB
+
+    def tearDown(self):
+        g.TAB = self._tab
+
+
+# ===================== 不污染遊戲頁面的全域 =====================
+class NoGlobalPollutionTests(unittest.TestCase):
+    """R2：判斷「換 document 了沒」不該往頁面寫東西。"""
+
+    def setUp(self):
+        self._tab = g.TAB
+
+    def tearDown(self):
+        g.TAB = self._tab
+
+    def test_document_token_changes_when_the_document_changes(self):
+        tab = FakeTab()
+        g.TAB = tab
+        before = g.document_token()
+        self.assertIsNotNone(before)
+        tab.send('Page.reload')
+        self.assertNotEqual(before, g.document_token())
+
+    def test_document_token_returns_none_when_page_is_unreachable(self):
+        g.TAB = FakeTab()
+        with mock.patch.object(g, 'evaluate', side_effect=RuntimeError('gone')):
+            self.assertIsNone(g.document_token())
+
+    def test_reload_waits_via_performance_time_origin(self):
+        tab = FakeTab(battle={'turn': '1', 'ready': True})
+        g.TAB = tab
+        with mock.patch.object(g.time, 'sleep'), mock.patch.object(g, 'log'):
+            state = g.reload_and_wait_battle(timeout=10)
+        self.assertIsNotNone(state)
+        self.assertEqual(state.get('turn'), '1')
+        joined = '\n'.join(tab.expressions)
+        self.assertIn('performance.timeOrigin', joined)
+        self.assertNotIn('__gbfReloadMark', joined)
+
+    def test_module_never_assigns_to_a_window_global(self):
+        """結構性檢查：gbf_cdp.py 不應該出現任何 `window.<name> =` 的寫入。"""
+        with open(os.path.join(ROOT, 'gbf_cdp.py'), 'r', encoding='utf-8') as f:
+            source = f.read()
+        hits = re.findall(r'window\.[A-Za-z_$][\w$]*\s*=(?!=)', source)
+        self.assertEqual(hits, [], '不該往遊戲頁面的 window 寫東西：%s' % hits)
 
 
 if __name__ == '__main__':

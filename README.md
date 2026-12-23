@@ -62,6 +62,12 @@ python gbf_cdp.py --no-cleanup
 
 :: 自己指定列表 URL
 python gbf_cdp.py --list-url "https://game.granbluefantasy.jp/#quest/assist"
+
+:: 結束時保留 debug Chrome（預設只會關掉「本次啟動」的那一個）
+python gbf_cdp.py --keep-chrome
+
+:: 安全停止時額外跳一個 MessageBox（預設只有音效＋console）
+python gbf_cdp.py --notify
 ```
 
 ## ⚠️ 兩個一定要知道的實測限制
@@ -134,9 +140,120 @@ CDP 版：
 - 滑鼠是 `mouseMoved` → `mousePressed` → `mouseReleased` 完整序列（有 hover、有抖動、
   有弧度路徑），事件是 `isTrusted: true`（離線測試有驗證）
 - 不用 `element.click()`／`dispatchEvent()`（`isTrusted: false`，最容易被抓到）
-- 一見到 CAPTCHA 字樣立即停止所有輸入，儲存 `captcha_stop.png`
+- 一見到驗證頁（見下一節）立即停止所有輸入，儲存完整案發現場
 
-⚠️ localhost 的 debug port 等於讓任何本機程式完全控制那個 Chrome。不用就關掉那個 Chrome。
+⚠️ localhost 的 debug port 等於讓任何本機程式完全控制那個 Chrome。不用就關掉那個 Chrome
+（現在預設會自動關閉「本次啟動」的那一個，見下一節）。
+
+## 本次強化（2026-12）
+
+### A. 降低 CDP 呼叫量
+
+舊版戰鬥等待迴圈每一輪打**兩次** `Runtime.evaluate`：一次 `document.body.innerText`
+（會強制 layout，而且整頁文字要序列化過 WebSocket），一次讀回合數。每輪間隔
+0.4–0.7 秒、最多跑 90 秒 —— 單場戰鬥約 **600 次 round-trip**。
+
+現在合成單一 `PROBE_JS`，一次拿回：
+
+| 欄位 | 意義 |
+|---|---|
+| `turn` | 現在第幾回合（`#js-turn-num-count` 的 `num-infoN`） |
+| `ready` | `.btn-auto` 可見 = 可以出招 |
+| `dialog` | `.btn-usual-ok` 可見 = 有彈窗 |
+| `result` | URL 含 `result_multi` = 結算頁 |
+| `url` | 目前網址（`result` 與驗證偵測都用得到，不必另外問） |
+| `frames` | 所有 iframe 的 src |
+| `marks` | 命中的驗證元件 selector |
+
+只有 probe 說「畫面跳出東西」或每 `text_every`（預設 4）輪，才做一次昂貴的 innerText。
+輪詢間隔也改成從 `poll_min`（0.3s）退避到 `poll_max`（0.9s）。
+迴圈結束會印出實際次數，可以直接對照：
+
+```
+本場輪詢 48 次（其中 innerText 12 次）
+```
+
+### B-1. 驗證頁偵測（不再只看文字）
+
+舊版只在 `innerText` 裡找 4 個英文字串，會被兩種情況繞過：驗證框其實在 **iframe** 裡
+（`innerText` 讀不到），或是靠**字體替換／語系切換**讓文字對不上。
+
+現在三層並用：
+
+1. **文字**：`captcha` / `recaptcha` / `hcaptcha` / `cf-challenge` /
+   `just a moment` / `checking your browser` / `verify you are human` /
+   `ロボットではありません` / `人機驗證` / `驗證碼` / `請完成驗證` …等
+2. **網址特徵**（URL 與 iframe src 都套）：`challenges.cloudflare.com`、
+   `/cdn-cgi/challenge-platform`、`geo.captcha-delivery.com`、`/_sec/cp_challenge/`、
+   `perimeterx`、`datadome`、`recaptcha`、`hcaptcha`、`access-verification`
+3. **DOM 節點**：`[class*=captcha]`、`[id*=captcha]`、`[data-sitekey]`、
+   `.g-recaptcha`、`#cf-wrapper`、`#challenge-form`
+
+另外 `wait_battle_ready()`（等 FULL 出現的那 45 秒）以前**完全不檢查**驗證頁，
+現在也納入了。
+
+### B-2. 不可逆失敗的斷路器
+
+舊版外層 `except Exception` 是「記錄 → 睡 0.5–2 秒 → 繼續」，沒有任何計數，
+所以被登出或網路斷掉就是**無限重試**。現在三個獨立計數，超過門檻就進入安全停止：
+
+| 狀況 | 門檻 | 停止後 `kind` |
+|---|---|---|
+| 未預期例外 | 連續 8 次 | `error` |
+| 一直不是 GBF 分頁 | 連續 10 次 | `offpage` |
+| CDP 重新連線失敗 | 連續 3 次 | `disconnect` |
+| 偵測到驗證頁 | 立即 | `captcha` |
+
+### C. Chrome 生命週期
+
+`launch_chrome()` 開出去的 process 現在會被記下來，結束時（含 Ctrl+C／SIGTERM／
+`--check`）先斷 WebSocket 再收拾**自己開的那一個**（Windows 用 `taskkill /T` 連子
+process 一起收）。
+
+- **沿用既有 Chrome 時不會誤殺**：單一實例交棒的情況下，我們 spawn 的 process
+  早就結束了，`poll()` 不是 `None` 就什麼都不做
+- `--keep-chrome` 可以完全跳過清理，維持舊行為
+
+debug port 也明確加上 `--remote-debugging-address=127.0.0.1`（實測 `netstat` 確認
+只有 loopback 在聽，沒有 `0.0.0.0`）。
+
+### D. 安全停止的完整案發現場
+
+觸發停止時除了截圖，還會寫一份 JSON（`captcha_stop.json`／`stop_<kind>.json`）：
+當下 URL、標題、時間戳、viewport、已打場數、冷卻參數、**最近 20 個動作摘要**，
+同時發出本機通知（console bell ＋ Windows 系統嗶聲；`--notify` 可加跳 MessageBox）。
+
+連 CDP 已經斷線、截圖失敗時，JSON 一樣會寫出來 —— 不然就查不到原因了。
+
+## 後續修正（R1 / R2）
+
+### R1. 只點「真的點得到」的元素
+
+舊版 `FIND_JS` / `POINT_JS` / `CARDS_JS` 只看 `getBoundingClientRect()` 的尺寸。
+但 `opacity: 0`、`pointer-events: none`、被兄弟節點蓋住、或躲在 `aria-hidden` 子樹
+裡的元素**一樣有尺寸** —— 腳本會算出一個座標點下去，實際打到別的東西（或什麼都沒打到），
+然後卡在重試迴圈。卡片掃描更嚴重：選中一張點不到的卡片，會讓主迴圈每次重選同一張。
+
+現在共用兩個 JS 檢查：
+
+| 函式 | 檢查內容 | 用在哪 |
+|---|---|---|
+| `__visible(el)` | 尺寸、`display`、`visibility`、`pointer-events`、`opacity`、祖先的 `aria-hidden` / `inert` | 卡片掃描（`CARDS_JS`）—— 候選可能還在畫面外，不能做 hit-test |
+| `__interactable(el)` | `__visible` **加上** `document.elementFromPoint()` hit-test，確認中心點最上層就是它自己或它的子孫 | 所有「馬上要按下去」的目標 |
+
+`tests/live_probe.py` 用真的誘餌驗證（透明 6×6 假按鈕、被兄弟節點蓋住的按鈕、
+`aria-hidden` 子樹、透明誘餌卡片）。實測：**舊版會點到 (608, 123) 那個透明誘餌，
+新版點到 (200, 150) 真的按鈕。**
+
+### R2. 不再往遊戲頁面寫全域變數
+
+`reload_and_wait_battle()` 以前會在 `Page.reload` 前往頁面塞
+`window.__gbfReloadMark = 1`，用來判斷是不是新 document。那是往別人的頁面寫東西，
+可能跟遊戲自己的程式碼撞名。
+
+現在改用 `performance.timeOrigin`（這個 document 開始導覽的時間戳；唯讀，而且每次
+新 document 都會變），完全不需要寫任何東西到頁面。`test_cdp.py` 裡有一條結構性測試，
+直接掃 `gbf_cdp.py` 確認不存在任何 `window.<name> =` 的寫入。
 
 ## 流程（與舊版一致）
 
@@ -158,23 +275,35 @@ CDP 版：
 | `ref_turn1.png` | TURN 標籤模板（後備用；主流程已改用 DOM 讀回合） |
 | `chrome-profile/` | 獨立 Chrome profile（登入狀態；不納入 git） |
 | `GBF自動刷本CDP.bat` | 入口 |
-| `tests/test_cdp.py` | 24 個離線測試（假 WebSocket server，不需要 Chrome 和遊戲） |
+| `tests/test_cdp.py` | 51 個離線測試（假 WebSocket server，不需要 Chrome 和遊戲） |
 | `tests/live_selftest.py` | 真實 Chrome 整合測試（headless／`--headed` 離屏） |
+| `tests/live_probe.py` | 真實 Chrome 驗證 `PROBE_JS` 的語法與行為（本機沒有 node，只能這樣驗） |
 
 ## 測試
 
 ```bat
-python -m unittest discover -s tests -v    :: 離線，24 項
-python tests/live_selftest.py              :: 真 Chrome，headless
+python -m unittest discover -s tests -v    :: 離線，51 項
+python tests/live_selftest.py              :: 真 Chrome，headless（26 項）
 python tests/live_selftest.py --headed     :: 真 Chrome，真窗（放到螢幕外）
+python tests/live_probe.py                 :: 真 Chrome，驗 PROBE_JS 與 R1 誘餌（25 項）
 ```
 
-`live_selftest` 實測 27–28 項全過，包括：CDP 送出的滑鼠事件是 `isTrusted: true`、
-截圖大小 == viewport 大小、非前景時畫面照常更新。
+`live_selftest` 實測 **26/26** 全過，包括：CDP 送出的滑鼠事件是 `isTrusted: true`、
+截圖大小 == viewport 大小、`list_cards()` 解析出名稱／HP／人數、非前景時畫面照常更新。
+
+`live_probe` 實測 **25/25** 全過，包括：`PROBE_JS` 是合法 JS 且執行得起來、
+回合變化讀得到、彈窗與結算頁判定正確、**captcha iframe 與 `.g-recaptcha` 節點都抓得到**、
+乾淨頁面不誤報、一次 `battle_state()` 確實只打 1 次 `Runtime.evaluate`、
+以及 R1 的四種誘餌都會被正確跳過（而正常元素沒有被誤殺）。
+
+> 這支是這次新增的。原本的 `live_selftest.py` 在 DOM 改寫後就壞了（還在呼叫已經
+> 不存在的 `read_layout()` / `scroll_down()` / `click(x, y)`），這次一併修好。
 
 ## 備註
 
 - 只供個人備份／研究用途；自動化違反遊戲條款，風險自負。
-- `gbf_cdp.log` 是執行 log；`_page.png`／`debug_*.png`／`captcha_stop.png` 是除錯截圖，不納入 repo。
-- `.debug_port` 記住上次開的 debug port，方便重跑時沿用同一個 Chrome。
-- Chrome 會跟著 console 一起關閉（detach 不成功）；這是預期行為。
+- `gbf_cdp.log` 是執行 log；`_page.png`／`debug_*.png`／`captcha_stop.png` 是除錯截圖，
+  `captcha_stop.json`／`stop_<kind>.json` 是停止時的案發現場，全部不納入 repo。
+- `.debug_port` 記住上次開的 debug port，方便重跑時沿用同一個 Chrome
+  （所以**上一次留下的 debug Chrome 會被沿用、不會被關掉**；只有「這次啟動的」才會在
+  結束時被收掉，`--keep-chrome` 則是完全不關）。
