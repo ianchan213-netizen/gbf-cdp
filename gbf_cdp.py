@@ -95,6 +95,19 @@ CFG = {
     'poll_growth': 1.20,              # 每次沒變化就乘這個倍率
     'text_every': 4,                  # 每幾輪才做一次完整的 innerText 讀取
 
+    # ---- 長動畫跳過 ----
+    # full-auto 自動召喚／技能的動畫有時很長。畫面上出現這些字樣就 reload 跳過
+    # —— 點完 FULL 之後伺服器其實就結算完了，動畫只是 client 端的，reload 會
+    # 直接抓到已經算好的狀態。
+    # 名字直接往這個 tuple 加就好，不用改程式。
+    'anim_skip_markers': ('ケーニヒ・ベシュテレン',),
+    'anim_skip_after': 60.0,          # 備援：等超過這麼久還沒轉回合也 reload 一次
+    'anim_skip_max': 3,               # 一場最多 reload 幾次（避免無限迴圈）
+    # 招式 cut-in 的容器。實測 GBF 是 DIV.prt-cutin > DIV.txt-cutin-party。
+    # probe 每一輪都會讀它的 textContent（單一小元素，很便宜），所以偵測窗口
+    # 比讀整頁 innerText（banner 只出現約 1 秒）寬得多。
+    'cutin_sels': ('.txt-cutin-party', '.prt-cutin'),
+
     # ---- 不可逆失敗的斷路器：連續失敗到門檻就安全停止，不要無限重試 ----
     'max_consecutive_errors': 8,      # 未預期例外
     'max_consecutive_offpage': 10,    # 一直不是 GBF 分頁（被登出／被導向驗證頁）
@@ -150,6 +163,7 @@ STOPPED = False     # 安全停止後就不再送出任何輸入
 BATTLES_DONE = 0
 MAX_BATTLES = 0     # >0 時打到這麼多場就正常結束（方便做有界的測試）
 KEEP_CHROME = False
+SKIP_CUTIN = False  # --skip-cutin：偵測到長動畫就 reload 跳過。實測通常更慢，預設關
 _MOUSE = [300, 300]   # 上次送出到頁面的 hover 位置（CDP 讀不到真實 hover，所以自己記錄）
 _VP = [None]
 
@@ -484,6 +498,15 @@ PROBE_JS = """
       try { if (document.querySelector(s)) marks.push(s); } catch (e) {}
     });
   } catch (e) {}
+  const cutin = [];
+  try {
+    __CUTIN_SELS__.forEach(function (s) {
+      try {
+        const el = document.querySelector(s);
+        if (el) cutin.push(String(el.textContent || '').trim());
+      } catch (e) {}
+    });
+  } catch (e) {}
   return {
     turn: digits || null,
     ready: vis(document.querySelector(__AUTO_SEL__)),
@@ -491,7 +514,8 @@ PROBE_JS = """
     result: String(document.URL).indexOf('result_multi') >= 0,
     url: String(document.URL),
     frames: frames,
-    marks: marks
+    marks: marks,
+    cutin: cutin.join(' ').slice(0, 300)
   };
 })()
 """.strip()
@@ -499,8 +523,11 @@ PROBE_JS = """
 
 def battle_state():
     """一次 CDP 呼叫拿到所有畫面狀態；讀不到回傳 {}。"""
+    # cut-in 的 selector 只在真的要跳過動畫時才編進 probe，不然每輪白做一次查詢
+    cutin_sels = list(CFG['cutin_sels']) if SKIP_CUTIN else []
     js = (PROBE_JS
           .replace('__MARK_SELS__', _jstr(list(CHALLENGE_MARK_SELS)))
+          .replace('__CUTIN_SELS__', _jstr(cutin_sels))
           .replace('__AUTO_SEL__', _jstr(CFG['full_attack_sel']))
           .replace('__OK_SEL__', _jstr(CFG['ok_sel'])))
     try:
@@ -560,13 +587,44 @@ def reload_and_wait_battle(timeout=45.0):
     before = document_token()
     reload('battle reset')
     if before is not None:
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            time.sleep(0.4)
-            now = document_token()
-            if now is not None and now != before:
-                break
+        wait_new_document(before, timeout)
     return wait_battle_ready(timeout)
+
+
+def wait_new_document(before, timeout):
+    """等 reload 之後的新 document 真的到達（這期間不要碰 DOM）。"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        time.sleep(0.4)
+        now = document_token()
+        if now is not None and now != before:
+            return True
+    return False
+
+
+def find_anim_marker(txt):
+    """畫面上有沒有「動畫很長」的招名／召喚名。回傳命中的那個字串。"""
+    t = (txt or '').casefold()
+    for marker in CFG['anim_skip_markers']:
+        if marker and marker.casefold() in t:
+            return marker
+    return None
+
+
+def anim_skip_reason(txt, skips_done, waited, force_due):
+    """該不該為了跳過長動畫而 reload？回傳理由字串，或 None。
+
+    刻意寫成純函式：這裡是整段邏輯最容易寫錯的地方（例如備援計時器忘了重新
+    上發條，就會在同一輪連續 reload 好幾次）。
+    """
+    if skips_done >= CFG['anim_skip_max']:
+        return None
+    marker = find_anim_marker(txt)
+    if marker:
+        return '畫面出現「%s」' % marker
+    if force_due:
+        return '等 %.0fs 還沒轉回合' % waited
+    return None
 
 
 # ===================== 輸入（CDP，不移動實體游標） =====================
@@ -1332,15 +1390,19 @@ def run(dry=False):
                 continue
             broke = False
             to_list = True
-            deadline = time.time() + CFG['battle_turn_wait']
+            battle_start = time.time()
+            deadline = battle_start + CFG['battle_turn_wait']
+            next_force = battle_start + CFG['anim_skip_after']
             interval = CFG['poll_min']
             polls = 0
             text_reads = 0
+            anim_skips = 0
             while True:
                 polls += 1
                 st = battle_state()
                 check_challenge(st)
                 # 只有 probe 說「畫面跳出東西」或每 text_every 輪，才做昂貴的 innerText
+                txt = None
                 if bool(st.get('dialog')) or bool(st.get('result')) \
                         or polls % CFG['text_every'] == 0:
                     text_reads += 1
@@ -1364,12 +1426,37 @@ def run(dry=False):
                     log('TURN %s -> %s（回合已轉換）' % (turn0, t2))
                     broke = True
                     break
+                # 回合還沒轉 -> 看看是不是卡在 full-auto 的長動畫上。
+                # cutin 是 probe 每一輪就順便拿到的小元素文字（零額外 CDP 呼叫），
+                # 比讀整頁 innerText 可靠得多 —— 那個 banner 只出現約 1 秒。
+                # 預設關閉：實測 reload 在戰鬥中要重跑整個入場流程（約 35 秒），
+                # 比它省下的動畫（約 26 秒）還貴，所以只有明確開啟時才做。
+                reason = None
+                if SKIP_CUTIN:
+                    reason = anim_skip_reason(st.get('cutin') or txt, anim_skips,
+                                              time.time() - battle_start,
+                                              time.time() >= next_force)
+                if reason:
+                    anim_skips += 1
+                    next_force = time.time() + CFG['anim_skip_after']   # 重新上發條
+                    log('長動畫跳過：%s -> reload（第 %d/%d 次）'
+                        % (reason, anim_skips, CFG['anim_skip_max']))
+                    t_reload = time.time()
+                    before_doc = document_token()
+                    reload('skip long animation')
+                    if before_doc is not None:
+                        wait_new_document(before_doc, 20.0)
+                    log('  （reload + 等新 document 花了 %.1fs；之後等回合轉換）'
+                        % (time.time() - t_reload))
+                    interval = CFG['poll_min']          # reload 之後重新加速輪詢
+                    continue
                 now = time.time()
                 if now >= deadline:
                     break
                 time.sleep(min(interval, max(0.05, deadline - now)))
                 interval = min(interval * CFG['poll_growth'], CFG['poll_max'])
-            log('本場輪詢 %d 次（其中 innerText %d 次）' % (polls, text_reads))
+            log('本場輪詢 %d 次（innerText %d 次、長動畫跳過 %d 次）'
+                % (polls, text_reads, anim_skips))
             if not broke:
                 log('等了 %.0fs 仍未見回合轉換／結算 -> 照樣返回列表' % CFG['battle_turn_wait'])
             if to_list:
@@ -1523,7 +1610,7 @@ def install_signal_handlers():
 
 
 def main():
-    global PORT, LIST_URL, TARGET_ID, KEEP_CHROME, MAX_BATTLES
+    global PORT, LIST_URL, TARGET_ID, KEEP_CHROME, MAX_BATTLES, SKIP_CUTIN
     parser = argparse.ArgumentParser(description='GBF 自動刷本（CDP 版：不搶滑鼠、不搶 foreground）')
     parser.add_argument('--port', type=int, help='連線到已經開著的 debug port（不開新 Chrome）')
     parser.add_argument('--chrome', help='chrome.exe 路徑')
@@ -1541,10 +1628,14 @@ def main():
                         help='安全停止時額外跳 MessageBox 通知（預設只有音效＋console）')
     parser.add_argument('--max-battles', type=int, default=0,
                         help='打到這麼多場就正常結束（0 = 不限；做有界測試用）')
+    parser.add_argument('--skip-cutin', action='store_true',
+                        help='偵測到長動畫（cut-in）就 reload 跳過。實測通常比直接等更慢，'
+                             '所以預設關閉；想試再開')
     args = parser.parse_args()
 
     KEEP_CHROME = args.keep_chrome
     MAX_BATTLES = max(0, args.max_battles)
+    SKIP_CUTIN = args.skip_cutin
     CFG['notify_popup'] = bool(args.notify)
     install_signal_handlers()
 

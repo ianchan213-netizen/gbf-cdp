@@ -446,10 +446,16 @@ class GameLogicTests(unittest.TestCase):
     def test_wait_battle_ready_times_out_without_full_button(self):
         g.TAB = FakeTab(battle={'turn': '1', 'ready': False})
         # 注意：g.time 就是 time 模組本身，所以一定要用 patch.object 讓它自己還原。
-        # （以前寫 `g.time.time = mock.Mock(...)` + `finally: g.time.time = time.time`
-        #   的話，finally 讀到的 `time.time` 已經是那個 mock，等於沒還原。）
+        # 另外用單調遞增的 callable，而不是固定長度的 list —— 後者只要多呼叫一次
+        # 就會 StopIteration，等於在測試裡埋地雷。
+        clock = {'t': 0.0}
+
+        def tick():
+            clock['t'] += 10.0
+            return clock['t']
+
         with mock.patch.object(g.time, 'sleep'), \
-             mock.patch.object(g.time, 'time', side_effect=[0, 1, 2, 100]):
+             mock.patch.object(g.time, 'time', side_effect=tick):
             self.assertIsNone(g.wait_battle_ready(timeout=10))
 
     # ---- 彈窗 ----
@@ -888,6 +894,116 @@ class NoGlobalPollutionTests(unittest.TestCase):
             source = f.read()
         hits = re.findall(r'window\.[A-Za-z_$][\w$]*\s*=(?!=)', source)
         self.assertEqual(hits, [], '不該往遊戲頁面的 window 寫東西：%s' % hits)
+
+
+# ===================== 長動畫跳過（full-auto 召喚／技能） =====================
+class AnimationSkipTests(unittest.TestCase):
+    """看到設定的招名／召喚名就 reload 跳過。
+
+    點完 FULL 之後伺服器其實就結算完了，動畫只是 client 端的，reload 會直接
+    抓到已經算好的狀態。
+    """
+
+    def setUp(self):
+        self._tab = g.TAB
+        self._markers = g.CFG['anim_skip_markers']
+        self._skip_cutin = g.SKIP_CUTIN
+
+    def tearDown(self):
+        g.TAB = self._tab
+        g.CFG['anim_skip_markers'] = self._markers
+        g.SKIP_CUTIN = self._skip_cutin
+
+    def test_skip_cutin_defaults_to_off(self):
+        """實測 reload 比直接等更慢，所以預設必須是關的。"""
+        import argparse
+        parser = argparse.ArgumentParser()
+        parser.add_argument('--skip-cutin', action='store_true')
+        self.assertFalse(parser.parse_args([]).skip_cutin)
+        self.assertFalse(g.SKIP_CUTIN, 'module 預設值也要是 False')
+
+    def test_cutin_selector_is_only_compiled_into_the_probe_when_enabled(self):
+        tab = FakeTab(battle={'turn': '1', 'ready': True})
+        g.TAB = tab
+        g.SKIP_CUTIN = False
+        g.battle_state()
+        off = tab.expressions[-1]
+        g.SKIP_CUTIN = True
+        g.battle_state()
+        on = tab.expressions[-1]
+        self.assertNotIn('.prt-cutin', off, '關閉時不該每輪白做一次查詢')
+        self.assertIn('.prt-cutin', on)
+
+    def test_marker_is_found_in_real_page_text(self):
+        g.TAB = FakeTab(texts=['バトル\nケーニヒ・ベシュテレン\n36%\n'])
+        self.assertEqual(g.find_anim_marker(g.read_text()), 'ケーニヒ・ベシュテレン')
+
+    def test_matching_ignores_case(self):
+        g.CFG['anim_skip_markers'] = ('Fated Chain',)
+        self.assertEqual(g.find_anim_marker('...\nFC fated chain 發動\n...'), 'Fated Chain')
+
+    def test_normal_battle_text_does_not_match(self):
+        self.assertIsNone(g.find_anim_marker('TURN 3\nFULL\n36%\n'))
+        self.assertIsNone(g.find_anim_marker(None))
+        self.assertIsNone(g.find_anim_marker(''))
+
+    def test_markers_are_configurable_without_touching_code(self):
+        self.assertTrue(g.CFG['anim_skip_markers'], '至少要有一個 marker')
+        for marker in g.CFG['anim_skip_markers']:
+            self.assertIsInstance(marker, str)
+            self.assertTrue(marker.strip(), '空字串會 match 所有東西')
+
+    # ---- anim_skip_reason：這裡是整段邏輯最容易寫錯的地方 ----
+    def test_marker_wins_over_the_backup_timer(self):
+        reason = g.anim_skip_reason('ケーニヒ・ベシュテレン', 0, 5.0, force_due=True)
+        self.assertIn('ケーニヒ・ベシュテレン', reason)
+
+    def test_backup_timer_fires_when_no_marker(self):
+        reason = g.anim_skip_reason('TURN 1\nFULL', 0, 61.0, force_due=True)
+        self.assertIn('61', reason)
+
+    def test_nothing_happens_while_waiting_normally(self):
+        self.assertIsNone(g.anim_skip_reason('TURN 1\nFULL', 0, 20.0, force_due=False))
+
+    def test_reloads_are_capped_so_it_cannot_loop_forever(self):
+        cap = g.CFG['anim_skip_max']
+        self.assertGreater(cap, 0)
+        self.assertIsNone(g.anim_skip_reason('ケーニヒ・ベシュテレン', cap, 999.0,
+                                             force_due=True),
+                          '達到上限之後就不能再用任何理由 reload')
+
+    def test_reload_after_cap_still_stops_at_the_backup_timer(self):
+        """上限用完 + 沒偵測到 -> 完全不 reload，讓原本的 90 秒逾時接手。"""
+        cap = g.CFG['anim_skip_max']
+        self.assertIsNone(g.anim_skip_reason('TURN 1', cap + 5, 500.0, force_due=True))
+
+    # ---- wait_new_document ----
+    def test_wait_new_document_detects_the_reload(self):
+        tab = FakeTab()
+        g.TAB = tab
+        before = g.document_token()
+        tab.send('Page.reload')                 # FakeTab 會讓 timeOrigin 前進
+        with mock.patch.object(g.time, 'sleep'):
+            self.assertTrue(g.wait_new_document(before, 5.0))
+
+    def test_wait_new_document_times_out_without_a_new_document(self):
+        g.TAB = FakeTab()
+        before = g.document_token()
+        with mock.patch.object(g.time, 'sleep'):
+            self.assertFalse(g.wait_new_document(before, 0.0))
+
+    def test_reload_and_wait_battle_still_needs_a_ready_battle(self):
+        """reload 之後如果 FULL 一直沒出現，還是要回報失敗（不能無限等）。"""
+        g.TAB = FakeTab(battle={'turn': '1', 'ready': False})
+        clock = {'t': 0.0}
+
+        def tick():
+            clock['t'] += 10.0
+            return clock['t']
+
+        with mock.patch.object(g, 'reload'), mock.patch.object(g.time, 'sleep'), \
+             mock.patch.object(g.time, 'time', side_effect=tick):
+            self.assertIsNone(g.reload_and_wait_battle(timeout=10))
 
 
 if __name__ == '__main__':

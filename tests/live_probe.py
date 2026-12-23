@@ -54,6 +54,9 @@ PAGE = """<!doctype html>
 
 <!-- 卡片列表：故意放在畫面外（要靠捲動才進得來），而且含一張透明誘餌卡片 -->
 <div id="cards" style="position:absolute;left:0;top:900px;width:400px;height:200px;overflow-y:auto;background:#111;"></div>
+
+<!-- 招式 cut-in：實測 GBF 是 div.prt-cutin > div.txt-cutin-party，而且是出現時才插進 DOM -->
+<div id="cutin-host"></div>
 <script>
   window.__events = [];
   for (const t of ['mousemove', 'mousedown', 'mouseup', 'click']) {
@@ -81,6 +84,14 @@ PAGE = """<!doctype html>
     document.body.appendChild(d);
   };
   window.__ready = true;
+
+  window.__showCutin = function (name) {
+    document.getElementById('cutin-host').innerHTML =
+      '<div class="prt-cutin"><div class="txt-cutin-party">' + name + '</div></div>';
+  };
+  window.__hideCutin = function () {
+    document.getElementById('cutin-host').innerHTML = '';
+  };
 
   (function () {
     const box = document.getElementById('cards');
@@ -166,6 +177,26 @@ def main():
               repr(st.get('result')))
         check('沒有 iframe -> frames 是空陣列', st.get('frames') == [], repr(st.get('frames')))
         check('沒有驗證節點 -> marks 是空陣列', st.get('marks') == [], repr(st.get('marks')))
+        check('沒有 cut-in -> cutin 是空字串', st.get('cutin') == '', repr(st.get('cutin')))
+
+        # ---- 長動畫偵測（--skip-cutin，預設關；這裡明確打開才驗）----
+        session.evaluate('window.__showCutin("ケーニヒ・ベシュテレン")')
+        check('--skip-cutin 關閉時，就算畫面有 cut-in 也不回報（probe 沒編進去）',
+              g.battle_state().get('cutin') == '', repr(g.battle_state().get('cutin')))
+        g.SKIP_CUTIN = True
+        try:
+            cutin = g.battle_state().get('cutin') or ''
+            check('開啟後 probe 抓到 cut-in 文字', 'ケーニヒ・ベシュテレン' in cutin, repr(cutin))
+            check('find_anim_marker 認得這個 cut-in',
+                  g.find_anim_marker(cutin) == 'ケーニヒ・ベシュテレン')
+            check('anim_skip_reason 會叫我們 reload',
+                  'ケーニヒ・ベシュテレン' in (g.anim_skip_reason(cutin, 0, 1.0, False) or ''),
+                  repr(g.anim_skip_reason(cutin, 0, 1.0, False)))
+            session.evaluate('window.__hideCutin()')
+            check('cut-in 消失後就不再觸發',
+                  g.find_anim_marker(g.battle_state().get('cutin')) is None)
+        finally:
+            g.SKIP_CUTIN = False
 
         # ---- 回合變化 ----
         session.evaluate('window.__setTurn(7)')

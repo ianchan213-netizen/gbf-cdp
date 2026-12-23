@@ -71,6 +71,9 @@ python gbf_cdp.py --notify
 
 :: 打到 1 場就正常結束（0 = 不限；做有界測試用，會走完整的收尾流程）
 python gbf_cdp.py --max-battles 1
+
+:: 偵測到長動畫（cut-in）就 reload 跳過（實測比直接等更慢，預設關閉，見下節）
+python gbf_cdp.py --skip-cutin
 ```
 
 ## ⚠️ 兩個一定要知道的實測限制
@@ -277,6 +280,40 @@ div.btn-multi-raid              ← 卡片本體
 現在改用 `performance.timeOrigin`（這個 document 開始導覽的時間戳；唯讀，而且每次
 新 document 都會變），完全不需要寫任何東西到頁面。`test_cdp.py` 裡有一條結構性測試，
 直接掃 `gbf_cdp.py` 確認不存在任何 `window.<name> =` 的寫入。
+
+## 長動畫跳過（`--skip-cutin`，**預設關閉**）
+
+full-auto 的自動召喚／技能有時動畫很長。這個選項會在偵測到 cut-in 時 `Page.reload`，
+直接抓伺服器已經算好的狀態。
+
+**實測結論：它會讓整體變慢，所以預設關閉。**
+
+| FULL → 回合轉換 | `--skip-cutin` |
+|---|---|
+| 45 / 46 / 49 秒 | 關 |
+| 54 / 57 秒 | 開 |
+
+原因是戰鬥中的 `Page.reload` 要重跑整個入場流程。log 會把成本拆給你：
+
+```
+01:08:00 長動畫跳過：畫面出現「ケーニヒ・ベシュテレン」 -> reload（第 1/3 次）
+01:08:01   （reload + 等新 document 花了 0.4s；之後等回合轉換）
+01:08:38 TURN 1 -> 2（回合已轉換）
+```
+
+那 0.4 秒只是 document 換手，**真正貴的是之後 GBF 重新初始化整個戰鬥畫面**（約 35 秒），
+比它省下的動畫（約 26 秒）還多。而且 reload 之後遊戲會停在「等輸入」的狀態。
+
+### 想改的話，它在做什麼
+
+- **偵測**：`PROBE_JS` 每一輪順便讀 `CFG['cutin_sels']` 的 `textContent`
+  （實測 GBF 是 `DIV.txt-cutin-party` ← `DIV.prt-cutin`），**零額外 CDP 呼叫**
+- **名字**放在 `CFG['anim_skip_markers']`，換隊伍直接改設定，不用改程式
+- **為什麼不讀整頁 `innerText`**：那個 banner 只出現約 1 秒，而整頁採樣是每 4 輪一次
+  （約 3.6 秒），幾乎一定漏掉；而且整頁 `textContent` 有 **5.2 MB**，不可能每輪算。
+  讀單一小元素把偵測窗口放大到約 6 秒。
+- **備援**：等超過 `CFG['anim_skip_after']`（60 秒）還沒轉回合，也會 reload 一次
+- **上限**：一場最多 reload `CFG['anim_skip_max']`（3）次，避免無限迴圈
 
 ## 流程（與舊版一致）
 
