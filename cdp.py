@@ -20,6 +20,7 @@ import hashlib
 import json
 import os
 import random
+import re
 import socket
 import struct
 import subprocess
@@ -378,6 +379,48 @@ def wait_debug_port(port, timeout=45.0):
             return True
         time.sleep(0.4)
     return False
+
+
+def read_active_port(profile_dir):
+    """Chrome 會喺 user-data-dir 寫低 `DevToolsActivePort`（第一行 = debug port）。
+
+    用嚟處理「同一個 profile 已經有 Chrome 開緊」嘅情況：咁樣再開新 instance
+    只會交俾現有嗰個，新 port 永遠唔會 listen，但舊嗰個其實已經可以用。
+    """
+    path = os.path.join(profile_dir or default_profile_dir(), 'DevToolsActivePort')
+    try:
+        with open(path, 'r', encoding='utf-8', errors='ignore') as f:
+            return int((f.readline() or '').strip())
+    except Exception:
+        return None
+
+
+def find_debug_port_for_profile(profile_dir):
+    """喺行緊嘅 chrome.exe 命令行搵有冇一個用緊呢個 profile 又帶 debug port。
+
+    實測場景：閂咗 console 之後 Chrome 仲生存住，下次再開 bat 時新 instance 只會
+    交俾舊嗰個（新 port 永遠唔 listen）—— 所以一定要識搵返舊 port。
+    """
+    if os.name != 'nt':
+        return None
+    try:
+        out = subprocess.run(
+            ['powershell', '-NoProfile', '-Command',
+             "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | "
+             "Select-Object -ExpandProperty CommandLine"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=25)
+    except Exception:
+        return None
+    text = (out.stdout or b'').decode('utf-8', 'replace')
+    target = os.path.abspath(profile_dir).replace('/', '\\').lower()
+    for line in text.splitlines():
+        low = line.replace('/', '\\').lower()
+        if '--remote-debugging-port=' not in low or target not in low:
+            continue
+        match = re.search(r'--remote-debugging-port=(\d+)', line)
+        if match:
+            return int(match.group(1))
+    return None
 
 
 def find_bookmark_url(name, profile_dir=None):

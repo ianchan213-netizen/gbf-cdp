@@ -461,10 +461,13 @@ def click_data_name(name, jit=3):
 
 
 def click_ok(fallback=None):
-    """彈窗 OK：文字『OK』-> GBF 標準 .btn-usual-ok -> 座標。"""
-    if click_text('OK'):
-        return True
+    """彈窗 OK：GBF 標準 .btn-usual-ok -> 文字『OK』-> 座標。
+
+    （順序掉轉：`.btn-usual-ok` 幾乎一定存在，可以少一次 JS 查詢同少一行 log 噪音。）
+    """
     if click_sel(CFG['ok_sel'], jit=2):
+        return True
+    if click_text('OK'):
         return True
     if fallback:
         log('冇 OK 元素 -> 用座標', fallback)
@@ -772,7 +775,7 @@ def clear_unclaimed(max_items=None):
                 break
             if not (is_result_screen(txt) or 'btn-usual-ok' in txt or '報酬' in txt):
                 break
-            if click_data_name('救援依頼一覧へ') or click_ok():
+            if click_data_name('救援依頼一覧へ') or click_text('救援依頼一覧へ') or click_ok():
                 time.sleep(rnd(1.2, 2.0))
                 break
             time.sleep(rnd(0.8, 1.5))
@@ -1072,6 +1075,19 @@ def write_sticky_port(port):
         pass
 
 
+def existing_port(profile):
+    """已經有 Chrome 開緊呢個 profile？有就回傳佢嘅 debug port（仲生存先算）。"""
+    for probe in (lambda: cdp.read_active_port(profile),
+                  lambda: cdp.find_debug_port_for_profile(profile)):
+        try:
+            port = probe()
+        except Exception:
+            port = None
+        if port and cdp.port_alive(port):
+            return port
+    return None
+
+
 def ensure_chrome(args):
     """回傳 debug port。已經有 debug Chrome 就沿用，冇就開一個。
 
@@ -1093,10 +1109,22 @@ def ensure_chrome(args):
     if not chrome:
         raise SystemExit('搵唔到 chrome.exe，用 --chrome 指路。')
     profile = args.profile_dir or os.path.join(HERE, 'chrome-profile')
+    # 同一個 profile 已經有 Chrome 開緊（例如上次閂咗 console 但 Chrome 冇死）：
+    # 再開新 instance 只會交俾佢，新 port 唔會 listen —— 直接用返佢個 port。
+    active = existing_port(profile)
+    if active:
+        log('偵測到已經有 Chrome 開住呢個 profile -> 直接連 port %d' % active)
+        write_sticky_port(active)
+        return active
     port = cdp.free_port()
     log('開 Chrome（隨機 debug port %d，profile：%s）' % (port, profile))
     cdp.launch_chrome(port, profile, url=args.url, chrome=chrome)
     if not cdp.wait_debug_port(port, timeout=args.launch_timeout):
+        active = existing_port(profile)
+        if active:
+            log('新 port 冇 listen，但搵到現成嘅 debug Chrome (%d) -> 用佢' % active)
+            write_sticky_port(active)
+            return active
         raise SystemExit('等唔到 Chrome DevTools（port %d）' % port)
     write_sticky_port(port)
     return port
