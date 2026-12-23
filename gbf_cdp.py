@@ -1430,8 +1430,10 @@ def run(dry=False):
                 # 回合還沒轉 -> 看看是不是卡在 full-auto 的長動畫上。
                 # cutin 是 probe 每一輪就順便拿到的小元素文字（零額外 CDP 呼叫），
                 # 比讀整頁 innerText 可靠得多 —— 那個 banner 只出現約 1 秒。
-                # 預設關閉：實測 reload 在戰鬥中要重跑整個入場流程（約 35 秒），
-                # 比它省下的動畫（約 26 秒）還貴，所以只有明確開啟時才做。
+                # 預設開啟（--no-skip-cutin 可關）。
+                # ⚠️ reload 之後一定要補按一次 FULL（見下面的 wait_battle_ready +
+                # click_full）：reload 會把遊戲退回「等輸入」，不補按的話回合數字
+                # 永遠不會動，整場會空轉到 battle_turn_wait 逾時。
                 reason = None
                 if SKIP_CUTIN:
                     reason = anim_skip_reason(st.get('cutin') or txt, anim_skips,
