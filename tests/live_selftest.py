@@ -1,16 +1,16 @@
 # -*- coding: utf-8 -*-
-"""真實 Chrome 整合測試（唔會碰你嘅遊戲、唔會碰你嘅 Chrome profile）。
+"""真實 Chrome 整合測試（不會碰你的遊戲、不會碰你的 Chrome profile）。
 
-開一個 `--headless=new` 嘅 Chrome（獨立 temp profile、本地 file:// 測試頁），
-驗證成條 CDP 鏈真係行得通：
+開一個 `--headless=new` 的 Chrome（獨立 temp profile、本地 file:// 測試頁），
+驗證整條 CDP 鏈真的行得通：
 
-    handshake -> /json/list 搵 target -> Runtime.evaluate -> Page.captureScreenshot
+    handshake -> /json/list 找 target -> Runtime.evaluate -> Page.captureScreenshot
     -> Input.dispatchMouseEvent（事件一定要 isTrusted:true）-> gbf_cdp 實際函數
 
 用法：
     python tests/live_selftest.py
 
-會 print 每一項檢查結果，最後 exit code 0 = 全部過。
+會 print 每一項檢查結果，最後 exit code 0 = 全部通過。
 """
 
 import os
@@ -87,7 +87,7 @@ def check(name, ok, detail=''):
 def main():
     chrome = cdp.find_chrome()
     if not chrome:
-        print('搵唔到 chrome.exe，跳過（用 --chrome 指路）')
+        print('找不到 chrome.exe，跳過（用 --chrome 指定路徑）')
         return 2
     print('chrome:', chrome)
 
@@ -102,16 +102,16 @@ def main():
     print('debug port:', port)
     headed = '--headed' in sys.argv
     if headed:
-        # 真視窗，但擺喺螢幕外：唔會搶焦點，但又真係一條 headed 嘅 render pipeline
-        print('模式: headed（--window-position=-4000,-4000，唔會係前景）')
+        # 真視窗，但放到螢幕外：不會搶焦點，但又真的是 headed 的 render pipeline
+        print('模式: headed（--window-position=-4000,-4000，不會是前景）')
         extra = ('--window-size=1200,800', '--window-position=-4000,-4000')
     else:
-        print('模式: headless=new（唔會開任何窗）')
+        print('模式: headless=new（不會開任何視窗）')
         extra = ('--headless=new', '--window-size=1200,800', '--disable-gpu')
     proc = cdp.launch_chrome(port, profile, url=page_url, chrome=chrome, extra=extra)
     session = None
     try:
-        if not check('Chrome 帶 debug port 起得成', cdp.wait_debug_port(port, timeout=60),
+        if not check('Chrome 帶 debug port 啟動成功', cdp.wait_debug_port(port, timeout=60),
                      'port %d' % port):
             return 1
 
@@ -120,14 +120,14 @@ def main():
               version.get('Browser'))
 
         target = cdp.find_gbf_target(port, g.CFG['url_marker'], g.CFG['title_markers'])
-        check('/json/list 搵到目標分頁', target is not None)
+        check('/json/list 找到目標分頁', target is not None)
         if not target:
             return 1
         print('       url: %s' % target.get('url'))
         print('       title: %s' % target.get('title'))
 
         session = cdp.CDP(target['webSocketDebuggerUrl'])
-        # 真係用 gbf_cdp 自己嘅函數／全域狀態（唔係另寫一套測試邏輯）
+        # 真的用 gbf_cdp 自己的函數／全域狀態（不是另寫一套測試邏輯）
         g.TAB = session
         g.PORT = port
         g.TARGET_ID = target.get('id')
@@ -139,14 +139,14 @@ def main():
             time.sleep(0.1)
         check('Runtime.evaluate 讀到頁面狀態', session.evaluate('window.__ready === true'))
 
-        check('gbf_cdp.is_gbf_page() 認得呢個分頁', g.is_gbf_page())
+        check('gbf_cdp.is_gbf_page() 認得這個分頁', g.is_gbf_page())
 
         txt = g.read_text()
-        check('gbf_cdp.read_text() 攞到 innerText', 'TARGET' in txt and '救援依頼一覧へ' in txt,
+        check('gbf_cdp.read_text() 取得 innerText', 'TARGET' in txt and '救援依頼一覧へ' in txt,
               repr(txt[:40]))
 
         rows = g.read_layout()
-        check('gbf_cdp.read_layout() 搵到倒數文字同座標',
+        check('gbf_cdp.read_layout() 找到倒數文字和座標',
               any(label == '00:27:07' and abs(top - 520) <= 3 for top, label in rows), str(rows))
 
         shot = g.screenshot()
@@ -154,30 +154,30 @@ def main():
               str(shot.size))
 
         vw, vh = g.viewport()
-        check('gbf_cdp.viewport() 攞到 viewport 大細', vw >= 1000 and vh >= 600,
+        check('gbf_cdp.viewport() 取得 viewport 大小', vw >= 1000 and vh >= 600,
               '%dx%d' % (vw, vh))
-        check('截圖大細同 viewport 一致（所以圖上 pixel == click 座標）',
+        check('截圖大小與 viewport 一致（所以圖上 pixel == click 座標）',
               shot.size == (vw, vh), '%s vs %s' % (shot.size, (vw, vh)))
 
-        # ---- 最重要：CDP 派嘅滑鼠事件係唔係 isTrusted 真事件 ----
+        # ---- 最重要：CDP 送出的滑鼠事件是不是 isTrusted 真事件 ----
         session.evaluate('window.__events = []')
-        check('gbf_cdp.click_viewport() 送到', g.click_viewport(300, 340))
+        check('gbf_cdp.click_viewport() 送出成功', g.click_viewport(300, 340))
         time.sleep(0.4)
         events = session.evaluate('window.__events') or []
         types = [e['type'] for e in events]
-        check('事件序列係 move -> down -> up -> click',
+        check('事件序列是 move -> down -> up -> click',
               types[-4:] == ['mousemove', 'mousedown', 'mouseup', 'click'], str(types))
-        check('所有事件都係 isTrusted:true（唔係合成事件）',
+        check('所有事件都是 isTrusted:true（不是合成事件）',
               bool(events) and all(e['trusted'] for e in events))
         down = [e for e in events if e['type'] == 'mousedown']
         up = [e for e in events if e['type'] == 'mouseup']
-        check('落點同要求一致（±4px 抖動內）',
+        check('落點與要求一致（±4px 抖動內）',
               bool(down) and abs(down[-1]['x'] - 300) <= 4 and abs(down[-1]['y'] - 340) <= 4,
               str(down[-1:] + up[-1:]))
-        check('mousedown 帶住 buttons=1／button=0(left)',
+        check('mousedown 帶有 buttons=1／button=0(left)',
               bool(down) and down[-1]['buttons'] == 1 and down[-1]['button'] == 0,
               str(down[-1:]))
-        check('mouseup 帶住 buttons=0',
+        check('mouseup 帶有 buttons=0',
               bool(up) and up[-1]['buttons'] == 0 and up[-1]['button'] == 0, str(up[-1:]))
 
         # ---- 視窗座標 -> viewport 座標轉換（page_top）----
@@ -189,12 +189,12 @@ def main():
               bool(events) and abs(events[-1]['y'] - 340) <= 4,
               str(events[-1:] if events else None))
 
-        # ---- 用文字搵掣再撳 ----
+        # ---- 用文字找按鈕再點擊 ----
         session.evaluate('window.__events = []')
-        check('gbf_cdp.click_text() 搵到「救援依頼一覧へ」', g.click_text('救援依頼一覧へ'))
+        check('gbf_cdp.click_text() 找到「救援依頼一覧へ」', g.click_text('救援依頼一覧へ'))
         time.sleep(0.4)
         events = session.evaluate('window.__events') or []
-        check('click_text 真係撳到嗰個掣（x≈310, y≈630）',
+        check('click_text 真的點擊到那個按鈕（x≈310, y≈630）',
               bool(events) and abs(events[-1]['x'] - 310) <= 12 and abs(events[-1]['y'] - 630) <= 12,
               str(events[-1:] if events else None))
 
@@ -206,7 +206,7 @@ def main():
               'scrollTop=%s' % top_after)
         g.scroll_top()
         time.sleep(0.2)
-        check('gbf_cdp.scroll_top() 捲返頂',
+        check('gbf_cdp.scroll_top() 捲回頂端',
               session.evaluate('document.getElementById("list").scrollTop') == 0)
 
         # ---- reload ----
@@ -216,13 +216,13 @@ def main():
             if session.evaluate('document.readyState') == 'complete':
                 break
             time.sleep(0.1)
-        check('reload 之後頁面仲連住',
+        check('reload 之後頁面仍連線著',
               session.evaluate('location.href').endswith('granbluefantasy.html'))
 
-        check('CAPTCHA 偵測唔會誤報', not g.captcha_present(g.read_text()))
+        check('CAPTCHA 偵測不會誤報', not g.captcha_present(g.read_text()))
 
-        # ---- 最關鍵：chrome 唔喺前景／被遮住時，畫面仲有冇更新？----
-        # 呢個就係「邊掛邊用部機」嘅前提：renderer 被節流就會停格。
+        # ---- 最關鍵：chrome 不在前景／被遮住時，畫面還有沒有更新？----
+        # 這就是「邊掛邊用電腦」的前提：renderer 被節流就會停格。
         ticks0 = session.evaluate('window.__ticks') or 0
         raf0 = session.evaluate('window.__raf') or 0
         shot_a = g.screenshot()
@@ -230,19 +230,19 @@ def main():
         ticks1 = session.evaluate('window.__ticks') or 0
         raf1 = session.evaluate('window.__raf') or 0
         shot_b = g.screenshot()
-        check('setInterval 冇被節流（2 秒 ≥10 次）', ticks1 - ticks0 >= 10,
+        check('setInterval 沒有被節流（2 秒 ≥10 次）', ticks1 - ticks0 >= 10,
               '%d -> %d' % (ticks0, ticks1))
-        check('requestAnimationFrame 仲跑緊（2 秒 ≥20 格）', raf1 - raf0 >= 20,
+        check('requestAnimationFrame 還在運作（2 秒 ≥20 格）', raf1 - raf0 >= 20,
               '%d -> %d' % (raf0, raf1))
-        check('兩次截圖內容唔同（畫面真係喺度變）',
+        check('兩次截圖內容不同（畫面真的在變）',
               shot_a.tobytes() != shot_b.tobytes(),
               '%d bytes vs %d bytes' % (len(shot_a.tobytes()), len(shot_b.tobytes())))
         focused = session.evaluate('document.hasFocus()')
         visible = session.evaluate('document.visibilityState')
         print('       document.hasFocus()=%s visibilityState=%s' % (focused, visible))
         if headed:
-            check('分頁仍然 visible（唔係 hidden 被凍結）', visible == 'visible', repr(visible))
-            # 參考數據（唔做 pass/fail）：視窗被縮到最細時 renderer 仲會唔會行
+            check('分頁仍然 visible（不是 hidden 被凍結）', visible == 'visible', repr(visible))
+            # 參考數據（不做 pass/fail）：視窗被縮到最小時 renderer 還會不會運作
             try:
                 wid = session.send('Browser.getWindowForTarget',
                                    {'targetId': target['id']})['windowId']
@@ -253,12 +253,12 @@ def main():
                 time.sleep(2.0)
                 t1 = session.evaluate('window.__ticks') or 0
                 r1 = session.evaluate('window.__raf') or 0
-                print('       [參考] 最小化 2 秒後：ticks +%d、rAF +%d （0 就代表停咗 render）'
+                print('       [參考] 最小化 2 秒後：ticks +%d、rAF +%d （0 就代表停了 render）'
                       % (t1 - t0, r1 - r0))
                 session.send('Browser.setWindowBounds',
                              {'windowId': wid, 'bounds': {'windowState': 'normal'}})
             except Exception as e:
-                print('       [參考] 最小化測試做唔到：%r' % (e,))
+                print('       [參考] 最小化測試無法進行：%r' % (e,))
     finally:
         if session is not None:
             try:

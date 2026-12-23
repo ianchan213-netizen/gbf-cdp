@@ -1,19 +1,19 @@
 # -*- coding: utf-8 -*-
-"""GBF 自動刷本 —— CDP 版（唔搶滑鼠、唔搶 foreground）。
+"""GBF 自動刷本 —— CDP 版（不搶滑鼠、不搶 foreground）。
 
-同 gbf-auto 完全獨立嘅另一份實作，兩邊可以分開跑（但唔好同時開，會互相打架）。
+與 gbf-auto 完全獨立的另一份實作，兩邊可以分開執行（但不要同時開啟，會互相衝突）。
 
 做法：
-- 輸入：CDP `Input.dispatchMouseEvent`（頁面收到嘅係 isTrusted 真事件，
-  但**唔會郁你部機嘅實體游標**、唔需要前景窗）
+- 輸入：CDP `Input.dispatchMouseEvent`（頁面收到的是 isTrusted 真事件，
+  但**不會移動你機器的實體游標**、不需要前景視窗）
 - 讀遊戲狀態：`Runtime.evaluate` 直接讀 DOM
-  （救援一覧每張卡嘅 HP%、人數、倒數、位置全部係 DOM 元素，唔使靠睇圖估）
-- 睇戰鬥畫面：`Page.captureScreenshot`（TURN 模板比對用）
-- 更新頁面：`Page.reload`；返列表：`Page.navigate`
+  （救援一覧每張卡的 HP%、人數、倒數、位置全部是 DOM 元素，不用靠看圖估計）
+- 看戰鬥畫面：`Page.captureScreenshot`（TURN 模板比對用）
+- 更新頁面：`Page.reload`；返回列表：`Page.navigate`
 
-座標系：**viewport CSS px**（同 `Input.dispatchMouseEvent` 一致）。
-列表頁所有掣都用 DOM selector／文字定位，唔靠座標；
-戰鬥畫面係 canvas，得少數座標常數要校（`CFG` 有註明）。
+座標系：**viewport CSS px**（與 `Input.dispatchMouseEvent` 一致）。
+列表頁所有按鈕都用 DOM selector／文字定位，不靠座標；
+戰鬥畫面是 canvas，只有少數座標常數要校準（`CFG` 有註明）。
 
 停止：console Ctrl+C。
 """
@@ -39,7 +39,7 @@ PORT_FILE = os.path.join(HERE, '.debug_port')
 _REF_IMG = Image.open(os.path.join(HERE, 'ref_turn1.png')).convert('L')
 REF = np.asarray(_REF_IMG, dtype=float).ravel()
 REF_NORM = (REF - REF.mean()) / (REF.std() + 1e-6)
-REF_SHAPE = _REF_IMG.size      # ref_turn1.png 嘅 (w, h)
+REF_SHAPE = _REF_IMG.size      # ref_turn1.png 的 (w, h)
 
 # ===================== 可調設定 =====================
 CFG = {
@@ -47,20 +47,20 @@ CFG = {
     'url_marker': 'granbluefantasy',
     'title_markers': ('グランブルー', 'Granblue Fantasy', 'Granblue'),
 
-    # ---- 救援一覧（全部 DOM 定位，唔靠座標）----
+    # ---- 救援一覧（全部 DOM 定位，不靠座標）----
     'card_sel': 'div.btn-multi-raid',
     'gauge_sel': '.prt-raid-gauge',
     'refresh_sel': '.btn-search-refresh',
     'preset_sel': '.btn-search-switch.slot4',     # 設定4 = シエテＨＬ
-    'list_scroll_max': 8,                          # 最多捲幾次搵候選
+    'list_scroll_max': 8,                          # 最多捲動幾次找候選
     'list_scroll_ratio': 0.85,
     'hp_thresholds': ((2, 50), (4, 70), (99, 90)),  # (人數上限, 最低 HP%)
 
-    # ---- 戰鬥／彈窗（canvas，viewport CSS px；有 DOM 文字嘅會優先用文字撳）----
-    'full_attack': (124, 415),        # 戰鬥：FULL 掣座標（實測）；有 .btn-auto 時優先 DOM
+    # ---- 戰鬥／彈窗（canvas，viewport CSS px；有 DOM 文字的會優先以文字點擊）----
+    'full_attack': (124, 415),        # 戰鬥：FULL 按鈕座標（實測）；有 .btn-auto 時優先 DOM
     'full_attack_sel': '.btn-auto',
-    'ok_sel': '.btn-usual-ok',        # GBF 標準 OK 掣
-    'close_sel': '.btn-usual-close',  # GBF 標準 閉じる 掣
+    'ok_sel': '.btn-usual-ok',        # GBF 標準 OK 按鈕
+    'close_sel': '.btn-usual-close',  # GBF 標準 閉じる 按鈕
     'party_confirm': (413, 756),      # サポーター畫面 OK
     'party_change_ok': (410, 548),    # パーティ編成変更 confirm OK
     'victory_ok': (302, 472),         # バトルに勝利 OK
@@ -72,18 +72,18 @@ CFG = {
     'turn_changed_sim': 0.85,
 
     # ---- 節奏 ----
-    'battle_turn_wait': 90.0,         # 撳 FULL 之後等幾秒（full-auto 出招實測要 ~15s）
+    'battle_turn_wait': 90.0,         # 點擊 FULL 之後等幾秒（full-auto 出招實測要 ~15s）
     'unknown_screen_limit': 15,
     'captcha_markers': ('access verification', 'enter the verification below',
                         'enter verification here', 'captcha'),
     'list_wait': 20.0,
     'tab_rebind_wait': 3.0,
     'max3_rest': (175.0, 200.0),      # 「最大3つ」上限提示後休息幾秒
-    # 未確認バトル：遊戲寫明 5 件以上就唔准入 multi battle。
-    # 入完 raid 打過之後走人，raid 之後結束就會變「未確認」，所以要定期清。
+    # 未確認バトル：遊戲寫明 5 件以上就不能參加 multi battle。
+    # 進入 raid 打過之後離開，raid 之後結束就會變成「未確認」，所以要定期清理。
     'unclaimed_url': 'https://game.granbluefantasy.jp/#quest/assist/unclaimed',
-    'unclaimed_every': 2,             # 每打幾多場清一次未確認バトル
-    'unclaimed_max': 20,              # 一次最多清幾多件
+    'unclaimed_every': 2,             # 每打多少場清一次未確認バトル
+    'unclaimed_max': 20,              # 一次最多清多少件
 }
 
 try:
@@ -93,18 +93,18 @@ except Exception:
 
 
 class CaptchaDetected(Exception):
-    """Access Verification 出現：一定要即刻停 input，交返人手。"""
+    """Access Verification 出現：一定要立即停止 input，交回人手。"""
 
 
 class TabLost(Exception):
-    """GBF 分頁／CDP 連線唔見咗。"""
+    """GBF 分頁／CDP 連線不見了。"""
 
 
 TAB = None          # cdp.CDP 連線
-TARGET_ID = None    # 目前連住嘅 target id
-LIST_URL = None     # 返列表要 navigate 去邊
+TARGET_ID = None    # 目前連線的 target id
+LIST_URL = None     # 返回列表要 navigate 到哪裡
 PORT = None
-_MOUSE = [300, 300]   # 上次派去頁面嘅 hover 位置（CDP 讀唔到真實 hover，所以自己記）
+_MOUSE = [300, 300]   # 上次送出到頁面的 hover 位置（CDP 讀不到真實 hover，所以自己記錄）
 _VP = [None]
 
 
@@ -129,7 +129,7 @@ def pause(base, var=0.25, lo=0.02):
 
 # ===================== 連線管理 =====================
 def connect(port, prefer_id=None):
-    """連去 GBF 分頁；回傳 (CDP, target_id)。"""
+    """連線到 GBF 分頁；回傳 (CDP, target_id)。"""
     target = None
     if prefer_id:
         for t in cdp.list_targets(port):
@@ -139,10 +139,10 @@ def connect(port, prefer_id=None):
     if target is None or target.get('type') != 'page':
         target = cdp.find_gbf_target(port, CFG['url_marker'], CFG['title_markers'])
     if not target:
-        raise TabLost('搵唔到 GBF 分頁（請確認 Chrome 開住 game.granbluefantasy.jp）')
+        raise TabLost('找不到 GBF 分頁（請確認 Chrome 開著 game.granbluefantasy.jp）')
     ws_url = target.get('webSocketDebuggerUrl')
     if not ws_url:
-        raise TabLost('target 冇 webSocketDebuggerUrl')
+        raise TabLost('target 沒有 webSocketDebuggerUrl')
     return cdp.CDP(ws_url), target.get('id')
 
 
@@ -159,12 +159,12 @@ def bind(port, prefer_id=None):
 
 
 def cdp_call(method, params=None, timeout=None):
-    """淨係用喺安全嘅讀取／導航 command（可以重連後重試先好用）。"""
+    """只用於安全的讀取／導航 command（這類 command 才可以在斷線重連後重試）。"""
     global TAB
     try:
         return TAB.send(method, params, timeout)
     except (ConnectionError, TimeoutError, OSError):
-        log('！CDP 連線斷咗 -> 重連')
+        log('！CDP 連線斷了 -> 重新連線')
         bind(PORT, TARGET_ID)
         return TAB.send(method, params, timeout)
 
@@ -173,7 +173,7 @@ def evaluate(expression, timeout=None):
     try:
         return TAB.evaluate(expression, timeout)
     except (ConnectionError, TimeoutError, OSError):
-        log('！CDP 連線斷咗 -> 重連')
+        log('！CDP 連線斷了 -> 重新連線')
         bind(PORT, TARGET_ID)
         return TAB.evaluate(expression, timeout)
 
@@ -193,7 +193,7 @@ def page_title():
 
 
 def is_gbf_page():
-    """GBF 分頁仲喺度？標題／URL 對唔上就當唔係（例如 CAPTCHA 頁會變英文標題）。"""
+    """GBF 分頁還在嗎？標題／URL 對不上就當作不是（例如 CAPTCHA 頁會變成英文標題）。"""
     try:
         url = page_url()
         title = page_title()
@@ -211,7 +211,7 @@ def captcha_present(txt):
 
 
 def handle_captcha_stop():
-    log('！！！ CAPTCHA / Access Verification 出現 -> 立即停止，唔會再送任何輸入。請人手完成驗證，之後自行重新啟動。')
+    log('！！！ CAPTCHA / Access Verification 出現 -> 立即停止，不會再送出任何輸入。請手動完成驗證，之後自行重新啟動。')
     try:
         screenshot().save(os.path.join(HERE, 'captcha_stop.png'))
         log('captcha screenshot saved: captcha_stop.png')
@@ -245,7 +245,7 @@ def viewport():
 def screenshot():
     """viewport 截圖，scale=1，所以圖上 pixel == viewport CSS px == click 座標。"""
     info = evaluate(VIEWPORT_JS) or {}
-    width, height = viewport()          # clientWidth/Height：唔會包埋 scrollbar
+    width, height = viewport()          # clientWidth/Height：不包含 scrollbar
     result = cdp_call('Page.captureScreenshot', {
         'format': 'png',
         'fromSurface': True,
@@ -255,12 +255,12 @@ def screenshot():
     }, timeout=20)
     data = result.get('data')
     if not data:
-        raise TabLost('Page.captureScreenshot 冇回圖')
+        raise TabLost('Page.captureScreenshot 沒有回傳圖片')
     return Image.open(io.BytesIO(base64.b64decode(data))).convert('RGB')
 
 
 def turn_sim(img):
-    """TURN1 模板比對；crop 用 viewport CSS 座標（會 resize 到模板大細）。"""
+    """TURN1 模板比對；crop 用 viewport CSS 座標（會 resize 到模板大小）。"""
     crop = img.crop(CFG['turn_crop']).convert('L')
     if crop.size != REF_SHAPE:
         crop = crop.resize(REF_SHAPE)
@@ -269,9 +269,9 @@ def turn_sim(img):
     return float((a * REF_NORM).mean())
 
 
-# 戰鬥畫面狀態：全部由 DOM 讀，唔靠睇圖
-# - #js-turn-num-count 入面嘅 num-infoN 就係而家第幾回合（實測 TURN1 -> num-info1，TURN2 -> num-info2）
-# - .btn-auto 出現 = 戰鬥畫面已經收到指令（可以撳 FULL）
+# 戰鬥畫面狀態：全部由 DOM 讀取，不靠看圖
+# - #js-turn-num-count 裡面的 num-infoN 就是現在第幾回合（實測 TURN1 -> num-info1，TURN2 -> num-info2）
+# - .btn-auto 出現 = 戰鬥畫面已經收到指令（可以點擊 FULL）
 BATTLE_JS = """
 (() => {
   const q = s => document.querySelector(s);
@@ -305,7 +305,7 @@ def battle_state():
 
 
 def turn_number(state=None):
-    """而家幾多回合（讀 DOM）；讀唔到回 None。"""
+    """現在第幾回合（讀 DOM）；讀不到回傳 None。"""
     st = state if state is not None else battle_state()
     try:
         return int(st.get('turn'))
@@ -314,7 +314,7 @@ def turn_number(state=None):
 
 
 def wait_battle_ready(timeout=45.0):
-    """等戰鬥畫面出到 FULL 掣（＝指令輸入得），順便拎回合數。"""
+    """等戰鬥畫面出現 FULL 按鈕（＝可以輸入指令），順便取得回合數。"""
     deadline = time.time() + timeout
     while time.time() < deadline:
         st = battle_state()
@@ -325,9 +325,9 @@ def wait_battle_ready(timeout=45.0):
 
 
 def reload_and_wait_battle(timeout=45.0):
-    """reload 之後要等**新 document** 真係載入咗，否則會撳落舊 DOM（撳唔到 FULL）。
+    """reload 之後要等**新 document** 真的載入了，否則會點擊到舊 DOM（點不到 FULL）。
 
-    做法：reload 前種一個 window 變數，reload 後見到佢消失就代表新 document 已經到。
+    做法：reload 前設定一個 window 變數，reload 後見到它消失就代表新 document 已經到達。
     """
     try:
         evaluate('window.__gbfReloadMark = 1')
@@ -345,7 +345,7 @@ def reload_and_wait_battle(timeout=45.0):
     return wait_battle_ready(timeout)
 
 
-# ===================== 輸入（CDP，唔郁實體游標） =====================
+# ===================== 輸入（CDP，不移動實體游標） =====================
 def _dispatch(mouse_type, x, y, buttons, button='none', click_count=0):
     TAB.send('Input.dispatchMouseEvent', {
         'type': mouse_type,
@@ -359,7 +359,7 @@ def _dispatch(mouse_type, x, y, buttons, button='none', click_count=0):
 
 
 def mouse_move(tx, ty):
-    """分幾步 hover 過去（唔會郁你部機嘅游標）。"""
+    """分幾步 hover 過去（不會移動你機器的游標）。"""
     sx, sy = _MOUSE
     dx, dy = tx - sx, ty - sy
     dist = (dx * dx + dy * dy) ** 0.5
@@ -382,9 +382,9 @@ def mouse_move(tx, ty):
 
 
 def click_viewport(tx, ty, jit=4):
-    """viewport CSS 座標 click 一下。唔需要 foreground，唔會搶你游標。"""
+    """viewport CSS 座標 click 一下。不需要 foreground，不會搶你的游標。"""
     if not is_gbf_page():
-        log('！而家唔係 GBF 分頁 -> 唔撳')
+        log('！現在不是 GBF 分頁 -> 不點擊')
         return False
     width, height = viewport()
     tx += random.randint(-jit, jit)
@@ -394,7 +394,7 @@ def click_viewport(tx, ty, jit=4):
     mouse_move(tx, ty)
     time.sleep(rnd(0.05, 0.20))
     if not is_gbf_page():
-        log('！撳之前分頁已經唔係 GBF -> 唔撳')
+        log('！點擊前分頁已經不是 GBF -> 不點擊')
         return False
     _dispatch('mousePressed', tx, ty, 1, 'left', 1)
     time.sleep(rnd(0.03, 0.08))
@@ -434,43 +434,43 @@ POINT_JS = """
 
 
 def click_text(name, jit=2):
-    """用文字搵掣，再用真 CDP click 撳（唔用 element.click()，避免 isTrusted=false）。"""
+    """用文字找按鈕，再用真 CDP click 點擊（不使用 element.click()，避免 isTrusted=false）。"""
     try:
         point = evaluate(FIND_JS.replace('__WANT__', _jstr(name)))
     except Exception as e:
-        log('click_text 搵唔到', name, repr(e))
+        log('click_text 找不到', name, repr(e))
         return False
     if not point:
-        log('click_text：畫面冇「%s」' % name)
+        log('click_text：畫面沒有「%s」' % name)
         return False
     return click_viewport(int(point['x']), int(point['y']), jit)
 
 
 def click_sel(selector, jit=3):
-    """用 CSS selector 搵掣再撳（唔靠座標）。"""
+    """用 CSS selector 找按鈕再點擊（不靠座標）。"""
     point = evaluate(POINT_JS.replace('__SEL__', _jstr(selector)))
     if not point:
-        log('click_sel：搵唔到 %s' % selector)
+        log('click_sel：找不到 %s' % selector)
         return False
     return click_viewport(int(point['x']), int(point['y']), jit)
 
 
 def click_data_name(name, jit=3):
-    """GBF 啲圖像掣冇文字，但有 `data-buton-name`（遊戲自己嘅拼法）屬性 —— 最可靠。"""
+    """GBF 的圖像按鈕沒有文字，但有 `data-buton-name`（遊戲自己的拼法）屬性 —— 最可靠。"""
     return click_sel('[data-buton-name="%s"]' % name, jit)
 
 
 def click_ok(fallback=None):
     """彈窗 OK：GBF 標準 .btn-usual-ok -> 文字『OK』-> 座標。
 
-    （順序掉轉：`.btn-usual-ok` 幾乎一定存在，可以少一次 JS 查詢同少一行 log 噪音。）
+    （順序對調：`.btn-usual-ok` 幾乎一定存在，可以少一次 JS 查詢和少一行 log 噪音。）
     """
     if click_sel(CFG['ok_sel'], jit=2):
         return True
     if click_text('OK'):
         return True
     if fallback:
-        log('冇 OK 元素 -> 用座標', fallback)
+        log('沒有 OK 元素 -> 用座標', fallback)
         return click_viewport(*fallback)
     return False
 
@@ -482,20 +482,20 @@ def click_close(fallback=None):
     if click_sel(CFG['close_sel'], jit=2):
         return True
     if fallback:
-        log('冇 閉じる 元素 -> 用座標', fallback)
+        log('沒有 閉じる 元素 -> 用座標', fallback)
         return click_viewport(*fallback)
     return False
 
 
 def click_full():
-    """戰鬥畫面的 FULL（自動攻擊）：有 DOM 掣就用，冇先落座標。"""
+    """戰鬥畫面的 FULL（自動攻擊）：有 DOM 按鈕就用，沒有才用座標。"""
     if click_sel(CFG['full_attack_sel'], jit=3):
         return True
     return click_viewport(*CFG['full_attack'])
 
 
 def reload(tag='reload'):
-    """等同 F5（用 CDP，唔需要前景窗）。"""
+    """等同 F5（用 CDP，不需要前景視窗）。"""
     cdp_call('Page.reload', {'ignoreCache': False}, timeout=25)
     log(tag, '-> Page.reload')
     return True
@@ -568,7 +568,7 @@ def _js(template, **kw):
 
 
 def _jstr(value):
-    """放個 Python 字串入 JS 表達式（保留日文，方便睇 log）。"""
+    """放入 Python 字串到 JS 表達式（保留日文，方便看 log）。"""
     return json.dumps(value, ensure_ascii=False)
 
 
@@ -577,7 +577,7 @@ def list_cards():
 
 
 def _scroll(action):
-    # action 係 JS 語句，唔可以 json 編碼（唔係的話會變成一條無作用嘅字串）
+    # action 是 JS 語句，不可以 json 編碼（否則會變成一條無作用的字串）
     js = SCROLL_JS.replace('__CARD_SEL__', _jstr(CFG['card_sel'])).replace('__ACTION__', action)
     try:
         return evaluate(js) or {}
@@ -595,16 +595,16 @@ def scroll_bottom():
 
 
 def scroll_step():
-    """向下捲一版；回傳 scrollTop 有冇變。"""
+    """向下捲一頁；回傳 scrollTop 有沒有變。"""
     r = _scroll('box.scrollTop = before + Math.round(box.clientHeight * %s);' % CFG['list_scroll_ratio'])
     return bool(r.get('ok')) and r.get('before') != r.get('after')
 
 
 def click_card(index):
-    """把卡片捲到畫面中再撳（回 True 代表撳到）。"""
+    """把卡片捲到畫面中再點擊（回傳 True 代表點擊到）。"""
     point = evaluate(_js(CARD_POINT_JS, card_sel=CFG['card_sel'], gauge=CFG['gauge_sel'], i=index))
     if not point:
-        log('卡片 %d 撳唔到（捲唔到入畫面？）' % index)
+        log('卡片 %d 點不到（捲不進畫面？）' % index)
         return False
     return click_viewport(int(point['x']), int(point['y']))
 
@@ -613,7 +613,7 @@ def ok_cand(v):
     hp, count = v.get('hp'), v.get('count')
     if hp is None or count is None:
         return False
-    if count <= 0 or count >= 6:          # 0 或 6/6 滿員都唔撳
+    if count <= 0 or count >= 6:          # 0 或 6/6 滿員都不點擊
         return False
     for max_n, min_hp in CFG['hp_thresholds']:
         if count <= max_n:
@@ -622,12 +622,12 @@ def ok_cand(v):
 
 
 def is_priority_candidate(v):
-    """1/6 且 HP >= 90% 優先；冇先至用 ok_cand 原規則。"""
+    """1/6 且 HP >= 90% 優先；沒有才使用 ok_cand 原規則。"""
     return v['count'] == 1 and v['hp'] is not None and v['hp'] >= 90
 
 
 def find_candidate_on_list(max_scrolls=None):
-    """由頂掃到底：先揀任何 1/6 HP90+；冇就返第一個符合原規則嘅候選。"""
+    """由頂掃到底：先選擇任何 1/6 HP90+；沒有就回傳第一個符合原規則的候選。"""
     if max_scrolls is None:
         max_scrolls = CFG['list_scroll_max']
     scroll_top()
@@ -645,13 +645,13 @@ def find_candidate_on_list(max_scrolls=None):
         if first_normal is None and eligible:
             first_normal = eligible[0]
         sig = [(c['i'], c['time'], c['request']) for c in cards]
-        if sig == last_sig:          # 捲完都冇新卡 -> 已經到底，唔使再捲
+        if sig == last_sig:          # 捲完都沒有新卡 -> 已經到底，不用再捲
             break
         last_sig = sig
         if step >= max_scrolls:
             break
         if not scroll_step():
-            # 捲唔到（可能已經到底）：再確認一次係咪真係到底
+            # 捲不動（可能已經到底）：再確認一次是不是真的到底
             before = _scroll('') or {}
             if not before.get('ok') or before.get('after') == before.get('max'):
                 break
@@ -666,7 +666,7 @@ def is_list_screen(txt):
 
 
 def is_max3_dialog(txt):
-    """「救援できるマルチバトルは最大3つまでです。」＝同時受注 3 件嘅上限提示。"""
+    """「救援できるマルチバトルは最大3つまでです。」＝同時受注 3 件的上限提示。"""
     t = txt or ''
     return ('最大3つ' in t) or ('最大３つ' in t)
 
@@ -674,14 +674,14 @@ def is_max3_dialog(txt):
 def dismiss_ended_dialog(txt):
     if '終了しているマルチバトル' not in txt:
         return False
-    log('ended-raid dialog -> OK, 返去更新列表')
+    log('ended-raid dialog -> OK, 返回更新列表')
     click_ok()
     time.sleep(rnd(0.4, 0.9))
     return True
 
 
 def dismiss_max3_dialog(txt):
-    """受注上限：撳 OK、休息一輪，再用返列表 URL。回 True 代表已處理。"""
+    """受注上限：點擊 OK、休息一輪，再重新導向到列表 URL。回傳 True 代表已處理。"""
     if not is_max3_dialog(txt):
         return False
     rest = rnd(*CFG['max3_rest'])
@@ -696,7 +696,7 @@ RESULT_MARKERS = ('QUEST RESULT', '獲得経験値', '獲得アイテム', 'バ�
 
 
 def is_result_screen(txt, url=None):
-    """結算／勝利畫面（URL 一定係 #result_multi/...）。"""
+    """結算／勝利畫面（URL 一定是 #result_multi/...）。"""
     if url is None:
         try:
             url = page_url()
@@ -706,7 +706,7 @@ def is_result_screen(txt, url=None):
 
 
 def handle_result_screen(txt):
-    """勝利／結算畫面：一路撳 OK，最後撳「救援依頼一覧へ」返列表。回 True 代表已處理。"""
+    """勝利／結算畫面：一路點擊 OK，最後點擊「救援依頼一覧へ」返回列表。回傳 True 代表已處理。"""
     if not is_result_screen(txt):
         return False
     log('result screen -> 處理結算')
@@ -720,7 +720,7 @@ def handle_result_screen(txt):
         txt = read_text()
         if is_list_screen(txt):
             return True
-    log('結算畫面處理完，仲未見到列表 -> navigate 返列表')
+    log('結算畫面處理完，還沒見到列表 -> navigate 返回列表')
     return return_to_list(skip_result=True)
 
 
@@ -739,10 +739,10 @@ UNCLAIMED_ITEM_JS = """
 
 
 def clear_unclaimed(max_items=None):
-    """清「未確認バトル」：淨係開結果頁就已經確認到（獎勵會入帳）。
+    """清「未確認バトル」：只要開啟結果頁就已經確認（獎勵會入帳）。
 
-    唔清嘅話累積到 5 件，遊戲就會拒絕參加任何 multi battle
-    （彈「未確認バトルを確認して下さい。」）—— 舊版最易玩死帳號嘅位。
+    不清的話累積到 5 件，遊戲就會拒絕參加任何 multi battle
+    （彈「未確認バトルを確認して下さい。」）—— 舊版最容易導致帳號被鎖的地方。
     """
     if max_items is None:
         max_items = CFG['unclaimed_max']
@@ -760,7 +760,7 @@ def clear_unclaimed(max_items=None):
             log('未確認バトル：讀取失敗', repr(e))
             return done
         if not item:
-            log('未確認バトル：清完 ✓（今次清咗 %d 件）' % done)
+            log('未確認バトル：清完 ✓（這次清了 %d 件）' % done)
             if LIST_URL and 'unclaimed' in page_url():
                 cdp_call('Page.navigate', {'url': LIST_URL}, timeout=30)
                 time.sleep(rnd(2.0, 3.0))
@@ -768,7 +768,7 @@ def clear_unclaimed(max_items=None):
         log('  確認未確認バトル：%s' % item.get('t'))
         click_viewport(int(item['x']), int(item['y']))
         time.sleep(rnd(2.0, 3.0))
-        # 結果頁：撳「救援依頼一覧へ」或者 OK 行完佢（撳唔到都可以，開過就當確認）
+        # 結果頁：點擊「救援依頼一覧へ」或者 OK 走完它（點不到也可以，開過就當確認）
         for _ in range(4):
             txt = read_text()
             if 'unclaimed' in page_url():
@@ -780,16 +780,16 @@ def clear_unclaimed(max_items=None):
                 break
             time.sleep(rnd(0.8, 1.5))
         done += 1
-    log('未確認バトル：處理咗 %d 件（可能仲有）' % done)
+    log('未確認バトル：處理了 %d 件（可能還有）' % done)
     return done
 
 
 def return_to_list(skip_result=False):
-    """返「救援依頼一覧」：navigate 去列表 URL（舊版撳書籤「本」）。"""
+    """返回「救援依頼一覧」：navigate 到列表 URL（舊版點擊書籤「本」）。"""
     if not LIST_URL:
-        log('！冇列表 URL，返唔到列表')
+        log('！沒有列表 URL，無法返回列表')
         return False
-    # 如果而家喺結算／勝利畫面，先撳「救援依頼一覧へ」（唔好硬 navigate 走，會漏咗結算）
+    # 如果現在在結算／勝利畫面，先點擊「救援依頼一覧へ」（不要直接 navigate 離開，會漏掉結算）
     if not skip_result:
         try:
             txt = read_text()
@@ -820,8 +820,8 @@ def return_to_list(skip_result=False):
                 raise
             except Exception:
                 pass
-        log('navigate 完都未見到列表 (attempt %d)' % (attempt + 1))
-    log('！返列表失敗')
+        log('navigate 完仍未見到列表 (attempt %d)' % (attempt + 1))
+    log('！返回列表失敗')
     return False
 
 
@@ -835,12 +835,12 @@ def run(dry=False):
             if TAB is None or TAB.closed:
                 bind(PORT, TARGET_ID)
             if not is_gbf_page():
-                log('！而家唔係 GBF 分頁（標題／URL 唔對）-> 暫停')
+                log('！現在不是 GBF 分頁（標題／URL 不對）-> 暫停')
                 time.sleep(CFG['tab_rebind_wait'])
                 bind(PORT, TARGET_ID)
                 continue
             if dry:
-                scroll_top()          # 捲返頂先讀（純 JS，唔會郁到滑鼠）
+                scroll_top()          # 捲回頂端再讀（純 JS，不會移動到滑鼠）
                 time.sleep(rnd(0.2, 0.4))
                 txt = read_text()
                 info = evaluate(VIEWPORT_JS) or {}
@@ -866,26 +866,26 @@ def run(dry=False):
             if dismiss_max3_dialog(txt):
                 continue
             if '未確認バトルを確認して下さい' in txt:
-                log('！遊戲話未確認バトル太多（>=5 就唔准入 raid）-> 撳 OK 去清')
+                log('！遊戲說未確認バトル太多（>=5 就不能參加 raid）-> 點擊 OK 去清')
                 click_ok()
                 time.sleep(rnd(1.5, 2.5))
                 clear_unclaimed()
                 continue
             if ('ログインするアカウントを選択してください' in txt) or ('ゲーム初期設定' in txt) \
                     or ('ログイン' in txt and 'キャンセル' in txt):
-                log('！！！ 而家係 GBF 登入／帳號選擇畫面 -> 停手，請人手登入一次'
-                    '（喺彈出嗰個 Chrome 窗登入，之後呢個 profile 會記住）')
+                log('！！！ 現在是 GBF 登入／帳號選擇畫面 -> 停手，請手動登入一次'
+                    '（在彈出的那個 Chrome 視窗登入，之後這個 profile 會記住）')
                 return
             if not is_list_screen(txt):
                 if is_result_screen(txt):
-                    log('而家喺勝利／結算畫面 -> 行完結算先')
+                    log('現在在勝利／結算畫面 -> 先走完結算')
                     handle_result_screen(txt)
                     non_list_streak = 0
                     continue
                 non_list_streak += 1
                 log('not list screen; wait', non_list_streak, txt[:40].replace('\n', ' '))
                 if non_list_streak >= 3:
-                    log('！連續', non_list_streak, '次唔係列表 -> navigate 返列表')
+                    log('！連續', non_list_streak, '次不是列表 -> navigate 返回列表')
                     return_to_list()
                     non_list_streak = 0
                     continue
@@ -976,7 +976,7 @@ def run(dry=False):
             if '終了しているマルチバトル' in txt:
                 continue
             if ('サポーター' in txt) or ('パーティ編成変更' in txt):
-                log('party flow stuck -> 返列表')
+                log('party flow stuck -> 返回列表')
                 return_to_list()
                 continue
             if dismiss_max3_dialog(txt):
@@ -986,7 +986,7 @@ def run(dry=False):
                 click_ok(CFG['victory_ok'])
                 time.sleep(rnd(0.3, 1.2))
                 continue
-            # ---- 戰鬥：等 DOM 講「可以出招」-> reload 清入場動畫 -> 撳 FULL -> 等回合轉 ----
+            # ---- 戰鬥：等 DOM 說「可以出招」-> reload 清入場動畫 -> 點擊 FULL -> 等回合轉 ----
             st = wait_battle_ready(45)
             if not st:
                 log('battle screen not ready in 45s -> continue')
@@ -1001,9 +1001,9 @@ def run(dry=False):
                 d = rnd(0.3, 1.5)
                 log('hesitate %.1fs' % d)
                 time.sleep(d)
-            log('撳 FULL (TURN %s)' % turn0)
+            log('點擊 FULL (TURN %s)' % turn0)
             if not click_full():
-                log('搵唔到 FULL 掣 -> 返列表')
+                log('找不到 FULL 按鈕 -> 返回列表')
                 return_to_list()
                 continue
             broke = False
@@ -1021,23 +1021,23 @@ def run(dry=False):
                     to_list = False
                     break
                 if is_result_screen(txt):
-                    log('勝利／結算畫面 -> 行完佢')
+                    log('勝利／結算畫面 -> 走完它')
                     handle_result_screen(txt)
                     broke = True
                     to_list = False
                     break
                 t2 = turn_number()
                 if t2 is not None and turn0 is not None and t2 != turn0:
-                    log('TURN %s -> %s（回合已轉）' % (turn0, t2))
+                    log('TURN %s -> %s（回合已轉換）' % (turn0, t2))
                     broke = True
                     break
             if not broke:
-                log('等咗 %.0fs 都未見回合轉／結算 -> 照樣返列表' % CFG['battle_turn_wait'])
+                log('等了 %.0fs 仍未見回合轉換／結算 -> 照樣返回列表' % CFG['battle_turn_wait'])
             if to_list:
                 return_to_list()
             battles_done += 1
             if CFG['unclaimed_every'] and battles_done % CFG['unclaimed_every'] == 0:
-                log('打咗 %d 場 -> 順手清未確認バトル（5 件以上會封鎖參戰）' % battles_done)
+                log('打了 %d 場 -> 順便清未確認バトル（5 件以上會封鎖參戰）' % battles_done)
                 clear_unclaimed()
         except KeyboardInterrupt:
             print('STOP')
@@ -1051,7 +1051,7 @@ def run(dry=False):
             try:
                 bind(PORT, TARGET_ID)
             except Exception as e2:
-                log('重連失敗', repr(e2))
+                log('重新連線失敗', repr(e2))
                 time.sleep(CFG['tab_rebind_wait'])
         except Exception as e:
             log('ERR', repr(e))
@@ -1076,7 +1076,7 @@ def write_sticky_port(port):
 
 
 def existing_port(profile):
-    """已經有 Chrome 開緊呢個 profile？有就回傳佢嘅 debug port（仲生存先算）。"""
+    """已經有 Chrome 開著這個 profile？有就回傳它的 debug port（還生存才算）。"""
     for probe in (lambda: cdp.read_active_port(profile),
                   lambda: cdp.find_debug_port_for_profile(profile)):
         try:
@@ -1089,31 +1089,31 @@ def existing_port(profile):
 
 
 def ensure_chrome(args):
-    """回傳 debug port。已經有 debug Chrome 就沿用，冇就開一個。
+    """回傳 debug port。已經有 debug Chrome 就沿用，沒有就開一個。
 
-    注意：Chrome 由 90 版左右開始**唔准用預設 profile 開 remote debugging**
+    注意：Chrome 由 90 版左右開始**不准用預設 profile 開 remote debugging**
     （會出 "DevTools remote debugging requires a non-default data directory"），
     所以一定要用一個獨立 profile 資料夾（預設 `chrome-profile/`）。
     """
     if args.port:
         if not cdp.port_alive(args.port):
-            raise SystemExit('port %d 冇 DevTools 回應（Chrome 有冇用 --remote-debugging-port 開？）' % args.port)
+            raise SystemExit('port %d 沒有 DevTools 回應（Chrome 有沒有用 --remote-debugging-port 開？）' % args.port)
         return args.port
     sticky = read_sticky_port()
     if sticky and cdp.port_alive(sticky):
-        log('沿用上次嘅 debug Chrome (port %d)' % sticky)
+        log('沿用上次的 debug Chrome (port %d)' % sticky)
         return sticky
     if args.no_launch:
-        raise SystemExit('冇開住嘅 debug Chrome，而 --no-launch 又唔准我開。')
+        raise SystemExit('沒有開著的 debug Chrome，而 --no-launch 又不准我開。')
     chrome = args.chrome or cdp.find_chrome()
     if not chrome:
-        raise SystemExit('搵唔到 chrome.exe，用 --chrome 指路。')
+        raise SystemExit('找不到 chrome.exe，請用 --chrome 指定路徑。')
     profile = args.profile_dir or os.path.join(HERE, 'chrome-profile')
-    # 同一個 profile 已經有 Chrome 開緊（例如上次閂咗 console 但 Chrome 冇死）：
-    # 再開新 instance 只會交俾佢，新 port 唔會 listen —— 直接用返佢個 port。
+    # 同一個 profile 已經有 Chrome 開著（例如上次關了 console 但 Chrome 沒死）：
+    # 再開新 instance 只會交給它，新 port 不會 listen —— 直接使用它的 port。
     active = existing_port(profile)
     if active:
-        log('偵測到已經有 Chrome 開住呢個 profile -> 直接連 port %d' % active)
+        log('偵測到已經有 Chrome 開著這個 profile -> 直接連線 port %d' % active)
         write_sticky_port(active)
         return active
     port = cdp.free_port()
@@ -1122,27 +1122,27 @@ def ensure_chrome(args):
     if not cdp.wait_debug_port(port, timeout=args.launch_timeout):
         active = existing_port(profile)
         if active:
-            log('新 port 冇 listen，但搵到現成嘅 debug Chrome (%d) -> 用佢' % active)
+            log('新 port 沒有 listen，但找到現成的 debug Chrome (%d) -> 使用它' % active)
             write_sticky_port(active)
             return active
-        raise SystemExit('等唔到 Chrome DevTools（port %d）' % port)
+        raise SystemExit('等不到 Chrome DevTools（port %d）' % port)
     write_sticky_port(port)
     return port
 
 
 def main():
     global PORT, LIST_URL, TARGET_ID
-    parser = argparse.ArgumentParser(description='GBF 自動刷本（CDP 版：唔搶滑鼠、唔搶 foreground）')
-    parser.add_argument('--port', type=int, help='連去已經開住嘅 debug port（唔開新 Chrome）')
+    parser = argparse.ArgumentParser(description='GBF 自動刷本（CDP 版：不搶滑鼠、不搶 foreground）')
+    parser.add_argument('--port', type=int, help='連線到已經開著的 debug port（不開新 Chrome）')
     parser.add_argument('--chrome', help='chrome.exe 路徑')
     parser.add_argument('--profile-dir', help='Chrome user-data-dir（預設 ./chrome-profile）')
-    parser.add_argument('--url', default=cdp.DEFAULT_URL, help='要開嘅遊戲網址')
-    parser.add_argument('--list-url', help='「救援依頼一覧」URL（唔指定就自動搵書籤「本」或沿用開機時嗰頁）')
-    parser.add_argument('--no-launch', action='store_true', help='唔准自動開 Chrome')
+    parser.add_argument('--url', default=cdp.DEFAULT_URL, help='要開啟的遊戲網址')
+    parser.add_argument('--list-url', help='「救援依頼一覧」URL（不指定就自動找書籤「本」或沿用啟動時那頁）')
+    parser.add_argument('--no-launch', action='store_true', help='不准自動開 Chrome')
     parser.add_argument('--launch-timeout', type=float, default=45.0)
-    parser.add_argument('--dry', action='store_true', help='只讀畫面印狀態，唔送任何輸入')
+    parser.add_argument('--dry', action='store_true', help='只讀畫面印狀態，不送任何輸入')
     parser.add_argument('--check', action='store_true', help='只列出 Chrome 分頁然後離開')
-    parser.add_argument('--no-cleanup', action='store_true', help='開場唔清未確認バトル')
+    parser.add_argument('--no-cleanup', action='store_true', help='開場不清未確認バトル')
     args = parser.parse_args()
 
     port = ensure_chrome(args)
@@ -1167,7 +1167,7 @@ def main():
         try:
             if is_list_screen(read_text()):
                 LIST_URL = page_url()
-                log('列表 URL（啟動時嗰頁）', LIST_URL)
+                log('列表 URL（啟動時那頁）', LIST_URL)
         except Exception:
             pass
 

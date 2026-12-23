@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
-"""離線測試：唔需要 Chrome、唔需要遊戲、唔會郁滑鼠。
+"""離線測試：不需要 Chrome、不需要遊戲、不會移動滑鼠。
 
-- 真係開一個 localhost 假 WebSocket server 嚟驗證 CDP client 嘅 handshake／framing／
-  id 對應（所以 `cdp.py` 唔係「只喺真 Chrome 度試過」）
-- 掃 source 確認幾個反偵測前提（唔呼叫 Runtime.enable、唔加 --enable-automation、
-  冇固定 9222 port）
+- 真的開一個 localhost 假 WebSocket server 來驗證 CDP client 的 handshake／framing／
+  id 對應（所以 `cdp.py` 不是「只在真 Chrome 試過」）
+- 掃 source 確認幾個反偵測前提（不呼叫 Runtime.enable、不加 --enable-automation、
+  沒有固定 9222 port）
 - 驗遊戲邏輯（HP 門檻、最大3つ彈窗、未確認バトル、DOM 回合讀取、座標／selector click）
 """
 import ast
@@ -32,7 +32,7 @@ import gbf_cdp as g  # noqa: E402
 
 # ===================== 假 Chrome / 假 WebSocket =====================
 class _Conn(object):
-    """假 server 睇 client frame（client 一定要 masked）。"""
+    """假 server 看 client frame（client 一定要 masked）。"""
 
     def __init__(self, conn):
         self.conn = conn
@@ -64,7 +64,7 @@ class _Conn(object):
         return fin, opcode, payload, masked
 
     def send_frame(self, opcode, payload, chunks=1):
-        """server -> client：唔會 mask。chunks>1 會故意切開幾段 sendall，考驗 client 緩衝。"""
+        """server -> client：不會 mask。chunks>1 會故意切開幾段 sendall，考驗 client 緩衝。"""
         header = bytes([0x80 | opcode])
         length = len(payload)
         if length < 126:
@@ -106,7 +106,7 @@ class FakeChrome(threading.Thread):
                 while b'\r\n\r\n' not in data:
                     chunk = conn.recv(4096)
                     if not chunk:
-                        raise ConnectionError('client 未 handshake 就收線')
+                        raise ConnectionError('client 未 handshake 就斷線')
                     data += chunk
                 key = re.search(rb'Sec-WebSocket-Key: (\S+)', data).group(1)
                 accept = base64.b64encode(
@@ -156,7 +156,7 @@ class WebSocketTests(unittest.TestCase):
             c.send_frame(0x9, b'ping')               # ping
             c.read_frame()                           # client 應該回 pong
             c.send_frame(0x8, b'')                   # close
-            time.sleep(0.3)                          # 等 client 讀完 close 先收線
+            time.sleep(0.3)                          # 等 client 讀完 close 再收線
 
         server = FakeChrome(handler)
         server.start()
@@ -191,7 +191,7 @@ class CDPSessionTests(unittest.TestCase):
             self.assertEqual(session.evaluate('1+1'), 'hi')
             events = []
             for _ in range(50):
-                events = session.events('Page.frameNavigated')   # events() 會 pop，所以要留住
+                events = session.events('Page.frameNavigated')   # events() 會 pop，所以要保留
                 if events:
                     break
                 time.sleep(0.02)
@@ -204,7 +204,7 @@ class CDPSessionTests(unittest.TestCase):
         self.assertIsNone(server.error)
 
     def _code_strings(self, name):
-        """只用 AST 抽真正嘅 string literal（唔受 docstring／註解影響）。"""
+        """只用 AST 抽出真正的 string literal（不受 docstring／註解影響）。"""
         with open(os.path.join(ROOT, name), 'r', encoding='utf-8') as f:
             tree = ast.parse(f.read())
         return [n.value for n in ast.walk(tree)
@@ -221,17 +221,17 @@ class CDPSessionTests(unittest.TestCase):
                     for arg in node.args[:1]:
                         if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
                             sent.append(arg.value)
-            self.assertNotIn('Runtime.enable', sent, '%s 唔應該 enable Runtime' % name)
-            self.assertNotIn('Page.enable', sent, '%s 唔應該 enable Page' % name)
-            self.assertNotIn('DOM.enable', sent, '%s 唔應該 enable DOM' % name)
-            self.assertNotIn('Network.enable', sent, '%s 唔應該 enable Network' % name)
+            self.assertNotIn('Runtime.enable', sent, '%s 不應該 enable Runtime' % name)
+            self.assertNotIn('Page.enable', sent, '%s 不應該 enable Page' % name)
+            self.assertNotIn('DOM.enable', sent, '%s 不應該 enable DOM' % name)
+            self.assertNotIn('Network.enable', sent, '%s 不應該 enable Network' % name)
 
         cdp_strings = self._code_strings('cdp.py')
         for forbidden in ('--enable-automation', '--headless', '--headless=new',
                           '--disable-blink-features=AutomationControlled'):
-            self.assertNotIn(forbidden, cdp_strings, 'cdp.py 唔應該加 %s' % forbidden)
+            self.assertNotIn(forbidden, cdp_strings, 'cdp.py 不應該加 %s' % forbidden)
         self.assertNotIn('--remote-debugging-port=9222', cdp_strings,
-                         '唔好用固定 debug port 9222')
+                         '不要用固定 debug port 9222')
 
         with open(os.path.join(ROOT, 'GBF自動刷本CDP.bat'), 'r', encoding='utf-8') as f:
             bat = f.read()
@@ -245,7 +245,7 @@ class ChromeHelperTests(unittest.TestCase):
     def test_free_port_is_actually_free(self):
         port = cdp.free_port()
         with socket.socket() as s:
-            s.bind(('127.0.0.1', port))       # 撞到就已佔用 -> OSError
+            s.bind(('127.0.0.1', port))       # 撞到就代表已佔用 -> OSError
         self.assertTrue(20000 <= port <= 60000)
 
     def test_launch_chrome_flags(self):
@@ -280,7 +280,7 @@ class ChromeHelperTests(unittest.TestCase):
                 json.dump(data, f)
             self.assertEqual(cdp.find_bookmark_url('本', td),
                              'https://game.granbluefantasy.jp/#quest/assist')
-            self.assertIsNone(cdp.find_bookmark_url('唔存在', td))
+            self.assertIsNone(cdp.find_bookmark_url('不存在', td))
 
 
 # ===================== 遊戲邏輯（DOM 版） =====================
@@ -293,7 +293,7 @@ RESULT_TXT = 'QUEST RESULT\n救援依頼一覧へ\n獲得経験値\n'
 
 
 class FakeTab(object):
-    """假 CDP：按 JS 特徵回傳唔同結果。"""
+    """假 CDP：按 JS 特徵回傳不同結果。"""
 
     def __init__(self, texts=None, url='https://game.granbluefantasy.jp/#quest/assist',
                  title='グランブルーファンタジー', battle=None, cards=None, points=None):
@@ -362,7 +362,7 @@ class GameLogicTests(unittest.TestCase):
         self.assertTrue(g.click_viewport(300, 400))
         types = [p['type'] for _, p in tab.sent]
         self.assertEqual(types[-3:], ['mouseMoved', 'mousePressed', 'mouseReleased'])
-        self.assertIn('mouseMoved', types[:-3])          # 有 hover 路徑，唔係瞬間跳
+        self.assertIn('mouseMoved', types[:-3])          # 有 hover 路徑，不是瞬間跳
         for _, params in tab.sent:
             self.assertEqual(params['pointerType'], 'mouse')
             self.assertLessEqual(params['x'], 646)
@@ -449,7 +449,7 @@ class GameLogicTests(unittest.TestCase):
     # ---- 彈窗 ----
     def test_max3_dialog_detected_even_when_list_text_is_present(self):
         self.assertTrue(g.is_max3_dialog(MAX3_TXT))
-        self.assertTrue(g.is_list_screen(MAX3_TXT))     # 呢個就係舊版空轉嘅原因
+        self.assertTrue(g.is_list_screen(MAX3_TXT))     # 這就是舊版空轉的原因
         self.assertFalse(g.is_max3_dialog(LIST_TXT))
 
     def test_max3_dialog_clicks_then_rests_then_returns_to_list(self):

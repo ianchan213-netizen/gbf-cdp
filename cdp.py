@@ -1,18 +1,18 @@
 # -*- coding: utf-8 -*-
 """極簡 Chrome DevTools Protocol (CDP) client —— 只用標準庫。
 
-點解要自己砌 WebSocket：目標機只有 Pillow + numpy，唔想多裝 pip 套件
-（`websocket-client` / `websockets` 都冇裝）。RFC 6455 客戶端只需要
-handshake + frame masking，呢個檔案自己做晒。
+為什麼要自己寫 WebSocket：目標機只有 Pillow + numpy，不想多裝 pip 套件
+（`websocket-client` / `websockets` 都沒有裝）。RFC 6455 客戶端只需要
+handshake + frame masking，這個檔案全部自己做。
 
-安全設計（同 gbf-auto 分開嘅獨立版本）：
-- **絕對唔會呼叫 `Runtime.enable` / `Page.enable`**。
-  `Runtime.enable` 會裝 console 攔截器，係最經典嘅「有 CDP 掛住」偵測手法
-  （頁面用 `console.debug` getter 一 fire 就知）。
+安全設計（與 gbf-auto 分開的獨立版本）：
+- **絕對不會呼叫 `Runtime.enable` / `Page.enable`**。
+  `Runtime.enable` 會裝 console 攔截器，是最經典的「有 CDP 掛著」偵測手法
+  （頁面用 `console.debug` getter 一 fire 就知道）。
   `Runtime.evaluate`、`Input.dispatchMouseEvent`、`Page.captureScreenshot`、
-  `Page.getLayoutMetrics`、`Page.reload`、`Page.navigate` 唔 enable domain 都用得。
-- 唔會用 `--enable-automation`（嗰條「Chrome is being controlled…」橫額 = 自報家門）。
-- debug port 每次隨機（唔用 9222），避免被掃 localhost 固定 port。
+  `Page.getLayoutMetrics`、`Page.reload`、`Page.navigate` 不 enable domain 也能使用。
+- 不會用 `--enable-automation`（那條「Chrome is being controlled…」橫幅 = 等於自行暴露身分）。
+- debug port 每次隨機（不用 9222），避免被掃描 localhost 固定 port。
 """
 
 import base64
@@ -131,7 +131,7 @@ class WebSocket(object):
         self._send_frame(0x1, text.encode('utf-8'))
 
     def recv_message(self):
-        """回傳一條完整文字訊息；收到 close 就回 None。"""
+        """回傳一條完整文字訊息；收到 close 就回傳 None。"""
         chunks = []
         while True:
             fin, opcode, payload = self._read_frame()
@@ -204,7 +204,7 @@ class CDP(object):
                         method = msg.get('method') or ''
                         self._events.setdefault(method, []).append(msg)
                     self._cv.notify_all()
-        except Exception as e:          # noqa: BLE001 - 連線斷咗要通知所有等待者
+        except Exception as e:          # noqa: BLE001 - 連線斷了要通知所有等待者
             with self._cv:
                 self._error = e
         finally:
@@ -226,11 +226,11 @@ class CDP(object):
             while self._pending.get(mid) is None:
                 if self._closed:
                     self._pending.pop(mid, None)
-                    raise ConnectionError('CDP 連線斷咗（%s）：%r' % (method, self._error))
+                    raise ConnectionError('CDP 連線斷了（%s）：%r' % (method, self._error))
                 remaining = deadline - time.time()
                 if remaining <= 0:
                     self._pending.pop(mid, None)
-                    raise TimeoutError('CDP %s 等 %.0fs 都冇回應' % (method, timeout or self.timeout))
+                    raise TimeoutError('CDP %s 等 %.0fs 都沒有回應' % (method, timeout or self.timeout))
                 self._cv.wait(min(0.2, remaining))
             msg = self._pending.pop(mid)
         if 'error' in msg:
@@ -238,7 +238,7 @@ class CDP(object):
         return msg.get('result', {})
 
     def evaluate(self, expression, timeout=None):
-        """Runtime.evaluate；唔會 Runtime.enable。"""
+        """Runtime.evaluate；不會 Runtime.enable。"""
         result = self.send('Runtime.evaluate', {
             'expression': expression,
             'returnByValue': True,
@@ -284,7 +284,7 @@ def list_targets(port):
 
 
 def find_gbf_target(port, url_marker=URL_MARKER, title_markers=TITLE_MARKERS):
-    """揀 GBF 個分頁。url 對唔到就退而用標題對。"""
+    """選擇 GBF 的分頁。url 對不上就退而用標題對。"""
     pages = [t for t in list_targets(port) if t.get('type') == 'page']
     for t in pages:
         if url_marker and url_marker in (t.get('url') or ''):
@@ -305,7 +305,7 @@ def free_port(low=20000, high=60000, tries=30):
             except OSError:
                 continue
         return port
-    raise RuntimeError('搵唔到可用 port')
+    raise RuntimeError('找不到可用 port')
 
 
 def find_chrome():
@@ -325,7 +325,7 @@ def default_profile_dir():
 
 
 def chrome_running():
-    """有冇 chrome.exe 行緊（用嚟判斷 debug flag 會唔會被單一實例食咗）。"""
+    """有沒有 chrome.exe 在執行（用來判斷 debug flag 會不會被單一實例吸收）。"""
     try:
         out = subprocess.run(['tasklist', '/FI', 'IMAGENAME eq chrome.exe', '/NH'],
                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15)
@@ -335,19 +335,19 @@ def chrome_running():
 
 
 def launch_chrome(port, profile_dir=None, url=DEFAULT_URL, chrome=None, extra=(), detach=True):
-    """開一個帶 debug port 嘅 Chrome。
+    """開一個帶 debug port 的 Chrome。
 
-    唔會加 --enable-automation／--headless。加咗一堆 disable-background-* 旗標，
-    係要令個分頁喺背景／被遮住時唔會被 Chrome 節流（renderer 停咗就截唔到畫面）。
-    回傳 Popen（呼叫者想收拾就先 terminate 佢）。
+    不會加 --enable-automation／--headless。加了一堆 disable-background-* 旗標，
+    是要讓分頁在背景／被遮住時不會被 Chrome 節流（renderer 停了就截不到畫面）。
+    回傳 Popen（呼叫者想收拾就先 terminate 它）。
 
-    detach=True：令 Chrome 唔會跟住呢個 console／父 process 一齊死
-    （Windows 上要 CREATE_BREAKAWAY_FROM_JOB，否則父 process 收工時 job object
-    會連 Chrome 一齊殺；實測過：唔 detach 嘅話 Chrome 一完成個 command 就消失）。
+    detach=True：讓 Chrome 不會跟著這個 console／父 process 一起死
+    （Windows 上要 CREATE_BREAKAWAY_FROM_JOB，否則父 process 結束時 job object
+    會連 Chrome 一起殺；實測過：不 detach 的話 Chrome 一完成 command 就消失）。
     """
     chrome = chrome or find_chrome()
     if not chrome:
-        raise RuntimeError('搵唔到 chrome.exe')
+        raise RuntimeError('找不到 chrome.exe')
     profile_dir = profile_dir or default_profile_dir()
     args = [
         chrome,
@@ -368,7 +368,7 @@ def launch_chrome(port, profile_dir=None, url=DEFAULT_URL, chrome=None, extra=()
     try:
         return subprocess.Popen(args, close_fds=True, creationflags=flags)
     except OSError:
-        # job object 唔准 breakaway：退返做普通 spawn
+        # job object 不准 breakaway：退回做普通 spawn
         return subprocess.Popen(args, close_fds=True)
 
 
@@ -382,10 +382,10 @@ def wait_debug_port(port, timeout=45.0):
 
 
 def read_active_port(profile_dir):
-    """Chrome 會喺 user-data-dir 寫低 `DevToolsActivePort`（第一行 = debug port）。
+    """Chrome 會在 user-data-dir 寫下 `DevToolsActivePort`（第一行 = debug port）。
 
-    用嚟處理「同一個 profile 已經有 Chrome 開緊」嘅情況：咁樣再開新 instance
-    只會交俾現有嗰個，新 port 永遠唔會 listen，但舊嗰個其實已經可以用。
+    用來處理「同一個 profile 已經有 Chrome 開著」的情況：這樣再開新 instance
+    只會交給現有那個，新 port 永遠不會 listen，但舊那個其實已經可以使用。
     """
     path = os.path.join(profile_dir or default_profile_dir(), 'DevToolsActivePort')
     try:
@@ -396,10 +396,10 @@ def read_active_port(profile_dir):
 
 
 def find_debug_port_for_profile(profile_dir):
-    """喺行緊嘅 chrome.exe 命令行搵有冇一個用緊呢個 profile 又帶 debug port。
+    """在執行中的 chrome.exe 命令行找有沒有哪個正在使用這個 profile 又帶 debug port。
 
-    實測場景：閂咗 console 之後 Chrome 仲生存住，下次再開 bat 時新 instance 只會
-    交俾舊嗰個（新 port 永遠唔 listen）—— 所以一定要識搵返舊 port。
+    實測場景：關了 console 之後 Chrome 還生存著，下次再開 bat 時新 instance 只會
+    交給舊那個（新 port 永遠不 listen）—— 所以一定要能找到舊 port。
     """
     if os.name != 'nt':
         return None
@@ -424,7 +424,7 @@ def find_debug_port_for_profile(profile_dir):
 
 
 def find_bookmark_url(name, profile_dir=None):
-    """喺 Chrome 書籤檔搵同名書籤嘅 URL（gbf-auto 用 UIA 撳「本」，CDP 版冇得撳瀏覽器 UI）。"""
+    """在 Chrome 書籤檔找同名書籤的 URL（gbf-auto 用 UIA 點擊「本」，CDP 版無法點擊瀏覽器 UI）。"""
     root = profile_dir or default_profile_dir()
     if not os.path.isdir(root):
         return None
