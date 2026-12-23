@@ -1,0 +1,415 @@
+# -*- coding: utf-8 -*-
+"""極簡 Chrome DevTools Protocol (CDP) client —— 只用標準庫。
+
+點解要自己砌 WebSocket：目標機只有 Pillow + numpy，唔想多裝 pip 套件
+（`websocket-client` / `websockets` 都冇裝）。RFC 6455 客戶端只需要
+handshake + frame masking，呢個檔案自己做晒。
+
+安全設計（同 gbf-auto 分開嘅獨立版本）：
+- **絕對唔會呼叫 `Runtime.enable` / `Page.enable`**。
+  `Runtime.enable` 會裝 console 攔截器，係最經典嘅「有 CDP 掛住」偵測手法
+  （頁面用 `console.debug` getter 一 fire 就知）。
+  `Runtime.evaluate`、`Input.dispatchMouseEvent`、`Page.captureScreenshot`、
+  `Page.getLayoutMetrics`、`Page.reload`、`Page.navigate` 唔 enable domain 都用得。
+- 唔會用 `--enable-automation`（嗰條「Chrome is being controlled…」橫額 = 自報家門）。
+- debug port 每次隨機（唔用 9222），避免被掃 localhost 固定 port。
+"""
+
+import base64
+import hashlib
+import json
+import os
+import random
+import socket
+import struct
+import subprocess
+import threading
+import time
+import urllib.request
+
+WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
+
+DEFAULT_URL = 'https://game.granbluefantasy.jp/'
+URL_MARKER = 'granbluefantasy'
+TITLE_MARKERS = ('グランブルー', 'Granblue Fantasy', 'Granblue')
+
+
+class CDPError(RuntimeError):
+    def __init__(self, method, error):
+        self.method = method
+        self.error = error
+        super().__init__('%s failed: %s' % (method, json.dumps(error)[:400]))
+
+
+# ============================ WebSocket (RFC 6455) ============================
+
+class WebSocket(object):
+    def __init__(self, url, timeout=30.0):
+        if not url.startswith('ws://'):
+            raise ValueError('only ws:// is supported: %r' % (url,))
+        rest = url[5:]
+        hostport, _, path = rest.partition('/')
+        host, _, port = hostport.partition(':')
+        self.path = '/' + path
+        self._send_lock = threading.Lock()
+        self._buf = b''
+        self.sock = socket.create_connection((host, int(port or 80)), timeout=timeout)
+        self.sock.settimeout(timeout)
+        key = base64.b64encode(os.urandom(16)).decode('ascii')
+        request = (
+            'GET %s HTTP/1.1\r\n'
+            'Host: %s:%s\r\n'
+            'Upgrade: websocket\r\n'
+            'Connection: Upgrade\r\n'
+            'Sec-WebSocket-Key: %s\r\n'
+            'Sec-WebSocket-Version: 13\r\n'
+            '\r\n'
+        ) % (self.path, host, port, key)
+        self.sock.sendall(request.encode('ascii'))
+        header = self._read_until(b'\r\n\r\n')
+        status = header.split(b'\r\n', 1)[0].decode('latin-1', 'replace')
+        if ' 101' not in status:
+            raise ConnectionError('websocket handshake failed: %s' % status)
+        expected = base64.b64encode(
+            hashlib.sha1((key + WS_GUID).encode('ascii')).digest()).decode('ascii')
+        if ('sec-websocket-accept: ' + expected.lower()).encode('ascii') not in header.lower():
+            raise ConnectionError('websocket handshake: bad Sec-WebSocket-Accept')
+
+    # ---- raw socket helpers ----
+    def _read_until(self, marker):
+        while marker not in self._buf:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise ConnectionError('websocket closed during handshake')
+            self._buf += chunk
+        end = self._buf.index(marker) + len(marker)
+        out, self._buf = self._buf[:end], self._buf[end:]
+        return out
+
+    def _read_exact(self, n):
+        while len(self._buf) < n:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise ConnectionError('websocket closed')
+            self._buf += chunk
+        out, self._buf = self._buf[:n], self._buf[n:]
+        return out
+
+    def _read_frame(self):
+        head = self._read_exact(2)
+        fin = bool(head[0] & 0x80)
+        opcode = head[0] & 0x0F
+        masked = bool(head[1] & 0x80)
+        length = head[1] & 0x7F
+        if length == 126:
+            length = struct.unpack('>H', self._read_exact(2))[0]
+        elif length == 127:
+            length = struct.unpack('>Q', self._read_exact(8))[0]
+        mask = self._read_exact(4) if masked else None
+        payload = self._read_exact(length) if length else b''
+        if mask:
+            payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        return fin, opcode, payload
+
+    def _send_frame(self, opcode, payload):
+        header = bytes([0x80 | opcode])
+        length = len(payload)
+        if length < 126:
+            header += bytes([0x80 | length])
+        elif length < 65536:
+            header += bytes([0x80 | 126]) + struct.pack('>H', length)
+        else:
+            header += bytes([0x80 | 127]) + struct.pack('>Q', length)
+        mask = os.urandom(4)
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        with self._send_lock:
+            self.sock.sendall(header + mask + masked)
+
+    # ---- public ----
+    def send_text(self, text):
+        self._send_frame(0x1, text.encode('utf-8'))
+
+    def recv_message(self):
+        """回傳一條完整文字訊息；收到 close 就回 None。"""
+        chunks = []
+        while True:
+            fin, opcode, payload = self._read_frame()
+            if opcode == 0x8:
+                try:
+                    self._send_frame(0x8, b'')
+                except Exception:
+                    pass
+                return None
+            if opcode == 0x9:
+                self._send_frame(0xA, payload)
+                continue
+            if opcode == 0xA:
+                continue
+            if opcode in (0x1, 0x2):
+                chunks = [payload]
+            elif opcode == 0x0:
+                chunks.append(payload)
+            else:
+                raise ConnectionError('unexpected websocket opcode %d' % opcode)
+            if fin:
+                return b''.join(chunks).decode('utf-8', 'replace')
+
+    def close(self):
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except Exception:
+            pass
+        try:
+            self.sock.close()
+        except Exception:
+            pass
+
+
+# ================================ CDP session ================================
+
+class CDP(object):
+    def __init__(self, ws_url, timeout=30.0):
+        self.ws = WebSocket(ws_url, timeout=timeout)
+        self.timeout = timeout
+        self._cv = threading.Condition()
+        self._pending = {}
+        self._events = {}
+        self._next_id = 1
+        self._closed = False
+        self._error = None
+        self._reader = threading.Thread(target=self._read_loop, daemon=True)
+        self._reader.start()
+
+    @property
+    def closed(self):
+        with self._cv:
+            return self._closed
+
+    def _read_loop(self):
+        try:
+            while True:
+                raw = self.ws.recv_message()
+                if raw is None:
+                    break
+                try:
+                    msg = json.loads(raw)
+                except ValueError:
+                    continue
+                mid = msg.get('id')
+                with self._cv:
+                    if mid is not None and mid in self._pending:
+                        self._pending[mid] = msg
+                    elif mid is None:
+                        method = msg.get('method') or ''
+                        self._events.setdefault(method, []).append(msg)
+                    self._cv.notify_all()
+        except Exception as e:          # noqa: BLE001 - 連線斷咗要通知所有等待者
+            with self._cv:
+                self._error = e
+        finally:
+            with self._cv:
+                self._closed = True
+                self._cv.notify_all()
+
+    def send(self, method, params=None, timeout=None):
+        with self._cv:
+            if self._closed:
+                raise ConnectionError('CDP 連線已斷：%r' % (self._error,))
+            mid = self._next_id
+            self._next_id += 1
+            self._pending[mid] = None
+        payload = json.dumps({'id': mid, 'method': method, 'params': params or {}})
+        self.ws.send_text(payload)
+        deadline = time.time() + (timeout or self.timeout)
+        with self._cv:
+            while self._pending.get(mid) is None:
+                if self._closed:
+                    self._pending.pop(mid, None)
+                    raise ConnectionError('CDP 連線斷咗（%s）：%r' % (method, self._error))
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    self._pending.pop(mid, None)
+                    raise TimeoutError('CDP %s 等 %.0fs 都冇回應' % (method, timeout or self.timeout))
+                self._cv.wait(min(0.2, remaining))
+            msg = self._pending.pop(mid)
+        if 'error' in msg:
+            raise CDPError(method, msg['error'])
+        return msg.get('result', {})
+
+    def evaluate(self, expression, timeout=None):
+        """Runtime.evaluate；唔會 Runtime.enable。"""
+        result = self.send('Runtime.evaluate', {
+            'expression': expression,
+            'returnByValue': True,
+            'awaitPromise': False,
+            'userGesture': False,
+        }, timeout)
+        details = result.get('exceptionDetails')
+        if details:
+            raise RuntimeError('JS 執行出錯：%s' % json.dumps(details)[:300])
+        value = (result.get('result') or {}).get('value')
+        return value
+
+    def events(self, method):
+        with self._cv:
+            items = self._events.pop(method, [])
+        return items
+
+    def close(self):
+        try:
+            self.ws.close()
+        except Exception:
+            pass
+
+
+# ============================ Chrome discovery / launch ============================
+
+def http_json(port, path, timeout=5.0):
+    url = 'http://127.0.0.1:%d%s' % (int(port), path)
+    with urllib.request.urlopen(url, timeout=timeout) as response:
+        return json.loads(response.read().decode('utf-8', 'replace'))
+
+
+def port_alive(port, timeout=2.0):
+    try:
+        data = http_json(port, '/json/version', timeout=timeout)
+        return bool(data.get('webSocketDebuggerUrl'))
+    except Exception:
+        return False
+
+
+def list_targets(port):
+    return http_json(port, '/json/list') or []
+
+
+def find_gbf_target(port, url_marker=URL_MARKER, title_markers=TITLE_MARKERS):
+    """揀 GBF 個分頁。url 對唔到就退而用標題對。"""
+    pages = [t for t in list_targets(port) if t.get('type') == 'page']
+    for t in pages:
+        if url_marker and url_marker in (t.get('url') or ''):
+            return t
+    for t in pages:
+        title = t.get('title') or ''
+        if any(m in title for m in title_markers):
+            return t
+    return None
+
+
+def free_port(low=20000, high=60000, tries=30):
+    for _ in range(tries):
+        port = random.randint(low, high)
+        with socket.socket() as s:
+            try:
+                s.bind(('127.0.0.1', port))
+            except OSError:
+                continue
+        return port
+    raise RuntimeError('搵唔到可用 port')
+
+
+def find_chrome():
+    candidates = [
+        os.path.expandvars(r'%ProgramFiles%\Google\Chrome\Application\chrome.exe'),
+        os.path.expandvars(r'%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe'),
+        os.path.expandvars(r'%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe'),
+    ]
+    for path in candidates:
+        if path and os.path.isfile(path):
+            return path
+    return None
+
+
+def default_profile_dir():
+    return os.path.expandvars(r'%LOCALAPPDATA%\Google\Chrome\User Data')
+
+
+def chrome_running():
+    """有冇 chrome.exe 行緊（用嚟判斷 debug flag 會唔會被單一實例食咗）。"""
+    try:
+        out = subprocess.run(['tasklist', '/FI', 'IMAGENAME eq chrome.exe', '/NH'],
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15)
+    except Exception:
+        return False
+    return b'chrome.exe' in (out.stdout or b'')
+
+
+def launch_chrome(port, profile_dir=None, url=DEFAULT_URL, chrome=None, extra=()):
+    """開一個帶 debug port 嘅 Chrome。
+
+    唔會加 --enable-automation／--headless。加咗一堆 disable-background-* 旗標，
+    係要令個分頁喺背景／被遮住時唔會被 Chrome 節流（renderer 停咗就截唔到畫面）。
+    """
+    chrome = chrome or find_chrome()
+    if not chrome:
+        raise RuntimeError('搵唔到 chrome.exe')
+    profile_dir = profile_dir or default_profile_dir()
+    args = [
+        chrome,
+        '--remote-debugging-port=%d' % port,
+        '--user-data-dir=%s' % profile_dir,
+        '--no-first-run',
+        '--no-default-browser-check',
+        '--disable-background-timer-throttling',
+        '--disable-renderer-backgrounding',
+        '--disable-backgrounding-occluded-windows',
+        '--disable-features=CalculateNativeWinOcclusion',
+    ]
+    args += list(extra)
+    args.append(url)
+    subprocess.Popen(args, close_fds=True)
+    return profile_dir
+
+
+def wait_debug_port(port, timeout=45.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if port_alive(port):
+            return True
+        time.sleep(0.4)
+    return False
+
+
+def find_bookmark_url(name, profile_dir=None):
+    """喺 Chrome 書籤檔搵同名書籤嘅 URL（gbf-auto 用 UIA 撳「本」，CDP 版冇得撳瀏覽器 UI）。"""
+    root = profile_dir or default_profile_dir()
+    if not os.path.isdir(root):
+        return None
+    paths = []
+    for entry in sorted(os.listdir(root)):
+        candidate = os.path.join(root, entry, 'Bookmarks')
+        if os.path.isfile(candidate):
+            paths.append(candidate)
+    paths.append(os.path.join(root, 'Bookmarks'))
+    for path in paths:
+        if not os.path.isfile(path):
+            continue
+        try:
+            with open(path, 'r', encoding='utf-8', errors='ignore') as f:
+                data = json.load(f)
+        except Exception:
+            continue
+        found = _walk_bookmarks(data.get('roots') or {}, name)
+        if found:
+            return found
+    return None
+
+
+def _walk_bookmarks(node, name):
+    if isinstance(node, dict):
+        if node.get('type') == 'url' and (node.get('name') or '').strip() == name:
+            return node.get('url')
+        for child in (node.get('children') or []):
+            found = _walk_bookmarks(child, name)
+            if found:
+                return found
+        for key in ('bookmark_bar', 'other', 'synced'):
+            if key in node:
+                found = _walk_bookmarks(node[key], name)
+                if found:
+                    return found
+    elif isinstance(node, list):
+        for child in node:
+            found = _walk_bookmarks(child, name)
+            if found:
+                return found
+    return None

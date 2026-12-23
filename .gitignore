@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.venv/
+gbf_cdp.log
+.debug_port
+debug_*.png
+captcha_stop.png
+chrome-profile/
