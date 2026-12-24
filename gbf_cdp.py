@@ -31,6 +31,7 @@ import sys
 import threading
 import time
 from collections import deque
+from urllib.parse import urlsplit
 
 import numpy as np
 from PIL import Image
@@ -114,6 +115,60 @@ BATTLES_DONE = 0
 MAX_BATTLES = 0     # >0 時打到這麼多場就正常結束（方便做有界的測試）
 KEEP_CHROME = False
 SKIP_CUTIN = True   # 偵測到長動畫（cut-in）就 reload 跳過；--no-skip-cutin 可關
+ASSIST_PRESET = 1   # 這次執行要用的救援設定（1 = 不看名稱／HP／人數，直接進第一張）
+ASSIST_PRESETS = (1, 2, 3, 4)
+FAST_REFRESH_POLL = 0.08
+ONE_CYCLE_URL = 'https://game.granbluefantasy.jp/#quest/supporter/104061/3'
+ONE_CYCLE_RESULT_URL = 'https://game.granbluefantasy.jp/#result/empty/2093624658'
+RAID_MENU_SEL = '.btn-raid-menu.menu'
+ONE_CYCLE_URL_RE = re.compile(r'^quest/supporter/(\d+)/(\d+)/?$')
+
+
+def one_cycle_url_parts(url):
+    """從 #quest/supporter/<quest_id>/<type_id> 取出兩個數字；不符合回 None。"""
+    if not isinstance(url, str):
+        return None
+    s = url.strip()
+    if not s or len(s) > 500 or any(ch.isspace() or ord(ch) < 32 for ch in s):
+        return None
+    try:
+        parsed = urlsplit(s)
+    except ValueError:
+        return None
+    m = ONE_CYCLE_URL_RE.match(parsed.fragment or '')
+    if not m:
+        return None
+    return m.group(1), m.group(2)
+
+
+def normalize_one_cycle_url(value):
+    """只接受 GBF 官網的 https://game.granbluefantasy.jp/#quest/supporter/<id>/<type>。"""
+    if not isinstance(value, str):
+        return None
+    s = value.strip()
+    try:
+        parsed = urlsplit(s)
+    except ValueError:
+        return None
+    if (parsed.scheme != 'https' or parsed.netloc != 'game.granbluefantasy.jp'
+            or parsed.path not in ('', '/') or parsed.query or parsed.username
+            or parsed.password or parsed.port):
+        return None
+    parts = one_cycle_url_parts(s)
+    if not parts:
+        return None
+    return 'https://game.granbluefantasy.jp/#quest/supporter/%s/%s' % parts
+
+
+def one_cycle_supporter_ok_selector(url):
+    """サポーター OK 的 selector 跟著所選網址的 quest id／type id 走，不用通用 OK。"""
+    parts = one_cycle_url_parts(url)
+    if not parts:
+        return None
+    return '.btn-usual-ok[data-quest-id="%s"][data-type-id="%s"]' % parts
+
+
+ONE_CYCLE_SUPPORTER_OK_SEL = one_cycle_supporter_ok_selector(ONE_CYCLE_URL)
 _MOUSE = [300, 300]   # 上次送出到頁面的 hover 位置（CDP 讀不到真實 hover，所以自己記錄）
 _VP = [None]
 
@@ -560,15 +615,20 @@ def _probe_js():
     return js
 
 
+def _battle_state_raw():
+    """同 battle_state()，但讀取失敗會拋錯；安全前置檢查用（不可以把失敗當成不在戰鬥）。"""
+    st = evaluate(_probe_js()) or {}
+    refresh_viewport(st.get('w'), st.get('h'))
+    return st
+
+
 def battle_state():
     """一次 CDP 呼叫拿到所有畫面狀態；讀不到回傳 {}。"""
     try:
-        st = evaluate(_probe_js()) or {}
+        return _battle_state_raw()
     except Exception as e:
         log('讀畫面狀態失敗', repr(e))
         return {}
-    refresh_viewport(st.get('w'), st.get('h'))
-    return st
 
 
 def turn_number(state=None):
@@ -580,7 +640,7 @@ def turn_number(state=None):
         return None
 
 
-def wait_battle_ready(timeout=45.0):
+def wait_battle_ready(timeout=45.0, honor_safe_stop=True):
     """等戰鬥畫面出現 FULL 按鈕（＝可以輸入指令），順便取得回合數。
 
     一次 probe 就同時拿到回合／ready／驗證跡象，不再每輪多打一次 innerText。
@@ -591,7 +651,7 @@ def wait_battle_ready(timeout=45.0):
     set_phase('wait_ready')
     while True:
         check_stop()                     # 被要求立即停止就不要再等了
-        if stop_requested():             # 安全停止：不要在這個時候才進新的一場
+        if honor_safe_stop and stop_requested():   # 安全停止：不要在這個時候才進新的一場
             log('收到停止要求 -> 不再等戰鬥畫面')
             return None
         st = battle_state()
@@ -889,6 +949,189 @@ def click_full():
     return click_viewport(*CFG['full_attack'])
 
 
+PRESET_STATE_JS = """
+(() => {
+  const el = document.querySelector(__SEL__);
+  if (!el) return {found: false, active: false, supported: false};
+  const stateWord = /(^|[\\s_-])(active|selected|current|checked|on)(?=$|[\\s_-])/i;
+  const isActive = (node) => {
+    const current = node.getAttribute('aria-current');
+    return stateWord.test(String(node.className || ''))
+        || node.getAttribute('aria-selected') === 'true'
+        || node.getAttribute('aria-pressed') === 'true'
+        || (!!current && current !== 'false');
+  };
+  let supported = isActive(el);
+  const all = document.querySelectorAll('.btn-search-switch');
+  for (let i = 0; i < all.length; i++) {
+    if (isActive(all[i])) {
+      supported = true;
+      break;
+    }
+  }
+  return {found: true, active: isActive(el), supported: supported};
+})()
+""".strip()
+
+
+def normalize_assist_preset(value, default=1):
+    """救援設定只接受 1／2／3／4；其他值（含壞掉的 API 參數）回到預設 1。"""
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        return default
+    return n if n in ASSIST_PRESETS else default
+
+
+def assist_preset_selector(preset=None):
+    """遊戲的救援設定分頁：設定1～4 → slot1～slot4。"""
+    n = normalize_assist_preset(ASSIST_PRESET if preset is None else preset)
+    return '.btn-search-switch.slot%d' % n
+
+
+def assist_raid_name(preset=None):
+    """目前救援設定要用的 Raid 名稱；設定 1 不看名稱，回空字串。"""
+    n = normalize_assist_preset(ASSIST_PRESET if preset is None else preset)
+    if n == 1:
+        return ''
+    return CFG.get('raid_%d' % n) or ''
+
+
+def preset_state(selector):
+    """盡量讀出目標分頁有沒有選中；讀不到就回 supported=False，由呼叫端用點擊後等待處理。"""
+    try:
+        return evaluate(_js(PRESET_STATE_JS, sel=selector)) or {}
+    except Exception as e:
+        log('讀救援設定狀態失敗', repr(e))
+        return {}
+
+
+def ensure_assist_preset(preset=None, timeout=2.0):
+    """確保目前在指定的救援設定；回傳 active／switched／missing／unconfirmed。
+
+    遊戲不一定有可靠的「選中」class／aria 可供辨識。有標記就等到目標亮起；
+    完全沒有標記時只能像舊版一樣點下去後短暫等待。若完全找不到按鈕或不確認，
+    回傳失敗讓主迴圈重試，不要用錯的名單去點卡。
+    """
+    n = normalize_assist_preset(ASSIST_PRESET if preset is None else preset)
+    selector = assist_preset_selector(n)
+    state = preset_state(selector)
+    if not state.get('found'):
+        return 'missing'
+    if state.get('active'):
+        return 'active'
+    log('切換到救援設定 %d（%s）' % (n, selector))
+    if not click_sel(selector):
+        return 'missing'
+    if not state.get('supported'):
+        log('救援設定選中標記讀不到 -> 點擊後短暫等待再更新')
+        sleep_i(rnd(0.45, 0.75))
+        return 'switched'
+    polls = max(1, int(float(timeout) / FAST_REFRESH_POLL))
+    for _ in range(polls):
+        check_stop()
+        sleep_i(FAST_REFRESH_POLL)
+        if preset_state(selector).get('active'):
+            sleep_i(rnd(0.25, 0.45))       # 等名單把新分頁的卡片畫出來
+            return 'switched'
+    return 'unconfirmed'
+
+
+RETREAT_MENU_POINT_JS = """
+(() => {
+  __HELPERS__
+  // 不要檢查整個 popup 的 pointer-events：GBF 的覆蓋層可能設 none，真正可點的
+  // 按鈕子元素再設 auto。只認「撤退按鈕自己確實可點」。
+  const pops = document.querySelectorAll('.pop-raid-menu');
+  const sels = ['.btn-withdrow', '.btn-withdraw'];
+  for (let j = 0; j < pops.length; j++) {
+    for (let i = 0; i < sels.length; i++) {
+      const el = pops[j].querySelector(sels[i]);
+      if (!el || !__interactable(el)) continue;
+      const r = el.getBoundingClientRect();
+      return {x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2)};
+    }
+  }
+  return null;
+})()
+""".strip()
+
+
+RAID_MENU_POINT_JS = """
+(() => {
+  __HELPERS__
+  const els = document.querySelectorAll(__SEL__);
+  for (let i = 0; i < els.length; i++) {
+    if (!__interactable(els[i])) continue;
+    const r = els[i].getBoundingClientRect();
+    return {x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2)};
+  }
+  return null;
+})()
+""".strip()
+
+
+RETREAT_CONFIRM_POINT_JS = """
+(() => {
+  __HELPERS__
+  // 只認 GBF 的通用確認彈窗，而且文字必須是「撤退」的確認句；其他提及撤退的
+  // 說明或普通彈窗一律不按 OK。
+  const boxes = document.querySelectorAll('.pop-usual');
+  // 實測一般 quest 的彈窗是 .pop-result-withdraw，文字是「撤退確認」＋
+  // 「撤退した場合、…」；其他模式仍可能是「撤退しますか」等問句。
+  const confirmWord = /撤退確認|撤退しますか|バトルを撤退し|バトルから撤退し/;
+  for (let i = 0; i < boxes.length; i++) {
+    const box = boxes[i];
+    const txt = String(box.innerText || '');
+    if (!box.classList.contains('pop-result-withdraw') && !confirmWord.test(txt)) continue;
+    const ok = box.querySelector('.btn-usual-ok');
+    if (!ok || !__interactable(ok)) continue;
+    const r = ok.getBoundingClientRect();
+    return {x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2)};
+  }
+  return null;
+})()
+""".strip()
+
+
+RETIRE_DONE_JS = """
+(() => {
+  __HELPERS__
+  // 實測 GBF 確認撤退後 URL 仍是 #raid/...，但戰鬥 DOM 會切到
+  // .prt-command-end.retire 並出現 .btn-result。這就代表撤退已完成，不需要
+  // 再點 .btn-result 或等 URL 變走；循環模式直接再用目標網址進下一輪。
+  const box = document.querySelector('.prt-command-end.retire');
+  if (!box || !__visible(box)) return false;
+  const result = box.querySelector('.btn-result');
+  return !!(result && __visible(result));
+})()
+""".strip()
+
+
+def retreat_menu_point():
+    """戰鬥選單裡的「撤退」按鈕（只有選單打開且在畫面上才會有座標）。"""
+    return evaluate(_js(RETREAT_MENU_POINT_JS))
+
+
+def raid_menu_point():
+    """右上角戰鬥 menu：頁面可能有多個同 class 的重疊節點，逐一找真正可點的那個。"""
+    return evaluate(_js(RAID_MENU_POINT_JS, sel=RAID_MENU_SEL))
+
+
+def retreat_confirm_point():
+    """撤退確認視窗的 OK；必須與「撤退」字樣在同一個可見區塊內，否則回 None。"""
+    return evaluate(_js(RETREAT_CONFIRM_POINT_JS))
+
+
+def one_cycle_retired():
+    """畫面上是否已進入 GBF 的「撤退完成」狀態（.prt-command-end.retire）。"""
+    try:
+        return bool(evaluate(_js(RETIRE_DONE_JS)))
+    except Exception as e:
+        log('讀撤退完成狀態失敗（先不當作完成）', repr(e))
+        return False
+
+
 def reload(tag='reload'):
     """等同 F5（用 CDP，不需要前景視窗）。"""
     cdp_call('Page.reload', {'ignoreCache': False}, timeout=25)
@@ -902,6 +1145,7 @@ CARDS_JS = """
 (() => {
   __HELPERS__
   const RAID = __RAID__;
+  const MATCH_NAME = __MATCH_NAME__;
   const out = [];
   const cards = document.querySelectorAll(__CARD_SEL__);
   for (let i = 0; i < cards.length; i++) {
@@ -912,7 +1156,7 @@ CARDS_JS = """
     if (!__visible(c)) continue;
     const q = (s) => { const e = c.querySelector(s); return e ? (e.textContent || '').trim() : ''; };
     const name = q('.txt-raid-name');
-    if (RAID && name.indexOf(RAID) < 0) continue;
+    if (MATCH_NAME && RAID && name.indexOf(RAID) < 0) continue;
     let hp = null;
     const g = c.querySelector('.prt-raid-gauge-inner');
     if (g) { const m = /([0-9.]+)%/.exec(g.style.width || ''); if (m) hp = parseFloat(m[1]); }
@@ -974,8 +1218,47 @@ def _jstr(value):
     return json.dumps(value, ensure_ascii=False)
 
 
-def list_cards():
-    return evaluate(_js(CARDS_JS, raid=CFG['raid'], card_sel=CFG['card_sel'])) or []
+def list_cards(match_name=True):
+    """讀目前 DOM 裡的救援卡；match_name=False 連名稱都不篩（救援設定 1／指紋用）。"""
+    return evaluate(_js(CARDS_JS, raid=assist_raid_name(), card_sel=CFG['card_sel'],
+                        match_name=bool(match_name))) or []
+
+
+def list_fingerprint(cards):
+    """列表內容的輕量指紋：不含位置，只比對名稱／HP／人數／倒數／救援者。"""
+    return tuple(
+        (c.get('i'), c.get('name'), c.get('count'), c.get('hp'),
+         c.get('time'), c.get('request'))
+        for c in (cards or [])
+    )
+
+
+def wait_fresh_candidate(old_fp, timeout=6.0):
+    """救援設定 1 的快速等待：名單一更新就回傳第一張卡，不掃描、不排序。
+
+    回傳 (狀態, 卡片)：狀態是 candidate／dialog／timeout。只有卡片指紋真的
+    變了才接受，避免按到更新前已經在畫面上的舊卡；代價是若更新後內容完全
+    相同（例如一筆新救援都沒有），會沿用原本的 6 秒上限後重新更新。
+    """
+    deadline = time.time() + float(timeout)
+    polls = 0
+    while time.time() < deadline:
+        polls += 1
+        check_stop()
+        sleep_i(FAST_REFRESH_POLL)
+        # 快速輪詢每 4 次（約 0.32 秒）順便做一次安全檢查；平常不讀整頁 innerText。
+        if polls == 1 or polls % 4 == 0:
+            st = battle_state() or {}
+            check_challenge(st)
+            if st.get('dialog'):
+                txt = read_text()
+                if dismiss_ended_dialog(txt) or dismiss_max3_dialog(txt):
+                    return 'dialog', None
+        cards = list_cards(match_name=False)
+        if cards and list_fingerprint(cards) != old_fp:
+            RT.stats(cards_seen=len(cards))
+            return 'candidate', cards[0]
+    return 'timeout', None
 
 
 def _scroll(action):
@@ -1069,10 +1352,11 @@ def find_candidate_on_list(max_scrolls=None):
     if first_normal is None:
         # 這是全新使用者最常見的「什麼都沒發生」：raid 名稱對不上，或 HP／人數
         # 都不到門檻。把「設定的名字」與「實際看到的名字」一起印出來，才查得下去。
-        log('！這輪沒有可打的候選。設定的 Raid 名稱＝%r' % CFG['raid'])
+        log('！這輪沒有可打的候選。設定的 Raid 名稱（救援設定 %d）＝%r'
+            % (ASSIST_PRESET, assist_raid_name()))
         log('！列表上看到的名稱：%s' % ('、'.join(seen_names[:8]) if seen_names else '(一張卡都沒掃到)'))
-        log('！名字對不上就改「Raid 名稱」（控制台 → 設定）；都沒有卡就想一下'
-            '「設定4」的列表是不是空的，或 HP 門檻太高。')
+        log('！名字對不上就改「救援設定 %d Raid 名稱」（控制台 → 設定）；都沒有卡就想一下'
+            '目前救援設定的列表是不是空的，或 HP 門檻太高。' % ASSIST_PRESET)
     return first_normal
 
 
@@ -1370,7 +1654,10 @@ def run(dry=False):
                 log('turn_sim', round(turn_sim(img), 3))
                 log('is_list_screen', is_list_screen(txt))
                 log('refresh at', evaluate(_js(POINT_JS, sel=CFG['refresh_sel'])))
-                log('preset4 at', evaluate(_js(POINT_JS, sel=CFG['preset_sel'])))
+                preset_sel = assist_preset_selector()
+                log('assist preset', ASSIST_PRESET, preset_sel,
+                    'state', preset_state(preset_sel),
+                    'at', evaluate(_js(POINT_JS, sel=preset_sel)))
                 img.save(os.path.join(HERE, '_page.png'))
                 log('screenshot saved: _page.png', img.size)
                 return
@@ -1411,53 +1698,72 @@ def run(dry=False):
             error_streak = 0            # 確認還好好的在列表頁 -> 斷路器歸零
             set_phase('list')
             RT.stats(error_streak=0)
-            if CFG['raid'] not in txt:
-                log('list is not on 設定4 -> click 設定4')
-                if not click_sel(CFG['preset_sel']):
-                    sleep_i(rnd(0.3, 0.8))
-                    continue
-                sleep_i(rnd(1.0, 2.0))
+            preset_result = ensure_assist_preset()
+            if preset_result in ('missing', 'unconfirmed'):
+                log('！無法確認目前是救援設定 %d（%s）-> 稍後重試'
+                    % (ASSIST_PRESET, preset_result))
+                sleep_i(rnd(0.25, 0.6))
+                continue
+            if preset_result == 'switched' and ASSIST_PRESET != 1:
                 txt = read_text()
-                if CFG['raid'] not in txt:
-                    log('still not シエテＨＬ list -> retry')
-                    sleep_i(rnd(0.3, 0.8))
-                    continue
-            old_txt = txt
             set_phase('refresh')
+            fast_pick = ASSIST_PRESET == 1
+            old_fp = None
+            if fast_pick:
+                # 更新前先記住名單；名稱不篩、HP／人數也不看，更新後第一張就進。
+                old_fp = list_fingerprint(list_cards(match_name=False))
             click_sel(CFG['refresh_sel'])
-            refreshed = False
-            dismissed = False
-            deadline = time.time() + 6.0
-            while time.time() < deadline:
-                sleep_i(rnd(0.3, 0.55))
-                txt = read_text()
-                if dismiss_ended_dialog(txt):
-                    dismissed = True
-                    break
-                if is_max3_dialog(txt):
-                    dismiss_max3_dialog(txt)
-                    dismissed = True
-                    break
-                if not txt:
+            if fast_pick:
+                fresh, cand = wait_fresh_candidate(old_fp)
+                if fresh == 'dialog':
                     continue
-                if txt != old_txt:
-                    refreshed = True
-                    break
-            if dismissed:
-                continue
-            if not refreshed:
-                log('list not refreshed within 6s -> retry')
-                sleep_i(rnd(0.3, 0.8))
-                continue
-            sleep_i(rnd(0.35, 0.65))
-            set_phase('pick')
-            cand = find_candidate_on_list()
+                if fresh != 'candidate':
+                    no_cand_streak += 1
+                    RT.stats(no_candidate_streak=no_cand_streak)
+                    if no_cand_streak in (3, 10, 30) or no_cand_streak % 50 == 0:
+                        log('！救援設定 1 已連續 %d 輪更新後等不到新卡，繼續刷新。'
+                            % no_cand_streak)
+                    else:
+                        log('救援設定 1：6 秒內等不到更新後的新卡 -> 重新更新')
+                    sleep_i(rnd(0.3, 0.8))
+                    continue
+                set_phase('pick')
+            else:
+                old_txt = txt
+                refreshed = False
+                dismissed = False
+                deadline = time.time() + 6.0
+                while time.time() < deadline:
+                    sleep_i(rnd(0.3, 0.55))
+                    txt = read_text()
+                    if dismiss_ended_dialog(txt):
+                        dismissed = True
+                        break
+                    if is_max3_dialog(txt):
+                        dismiss_max3_dialog(txt)
+                        dismissed = True
+                        break
+                    if not txt:
+                        continue
+                    if txt != old_txt:
+                        refreshed = True
+                        break
+                if dismissed:
+                    continue
+                if not refreshed:
+                    log('list not refreshed within 6s -> retry')
+                    sleep_i(rnd(0.3, 0.8))
+                    continue
+                sleep_i(rnd(0.35, 0.65))
+                set_phase('pick')
+                cand = find_candidate_on_list()
             if not cand:
                 no_cand_streak += 1
                 RT.stats(no_candidate_streak=no_cand_streak)
                 if no_cand_streak in (3, 10, 30) or no_cand_streak % 50 == 0:
                     log('！連續 %d 輪都找不到可打的候選 —— 最可能是「Raid 名稱」'
-                        '設錯（現在是 %r），或這個列表本來就沒有能打的。' % (no_cand_streak, CFG['raid']))
+                        '設錯（現在是 %r），或這個列表本來就沒有能打的。'
+                        % (no_cand_streak, assist_raid_name()))
                 continue
             no_cand_streak = 0
             log('CANDIDATE', cand)
@@ -1863,12 +2169,422 @@ def apply_config(values, save=False, path=None):
     return merged, None, rev
 
 
+# ===================== 單次流程：進場 → FULL AUTO → 撤退 =====================
+def _one_cycle_login_screen(txt):
+    txt = txt or ''
+    return ('ログインするアカウントを選択してください' in txt) or ('ゲーム初期設定' in txt) \
+        or ('ログイン' in txt and 'キャンセル' in txt)
+
+
+def _wait_one_cycle_supporter(target, timeout=45.0):
+    """等目標網址的サポーター畫面；任何不確定（非目標網址、登入頁）都不回 True。"""
+    deadline = time.time() + float(timeout)
+    while time.time() < deadline:
+        check_stop()
+        try:
+            txt = read_text()
+            cur = page_url() or ''
+        except (CaptchaDetected, StopRequested, NeedsLogin):
+            raise
+        except Exception as e:
+            log('單次流程：等待頁面載入中（略過這次讀取）', repr(e))
+            txt, cur = '', ''
+        if _one_cycle_login_screen(txt):
+            raise NeedsLogin('現在是登入／帳號選擇畫面')
+        if cur.rstrip('/') == target.rstrip('/') and 'サポーター' in txt:
+            return txt
+        sleep_i(rnd(0.35, 0.65))
+    return None
+
+
+def click_one_cycle_supporter_ok(target=None):
+    """只點目標關卡的サポーター OK（用網址的 quest id／type id 綁定，不用通用 OK／座標）。"""
+    check_stop()
+    selector = one_cycle_supporter_ok_selector(target or ONE_CYCLE_URL)
+    if not selector:
+        log('！單次流程：目標網址格式不允許，無法產生サポーター OK selector')
+        return False
+    if not click_sel(selector, jit=2):
+        log('！單次流程：找不到目標關卡的サポーター OK（%s）' % selector)
+        return False
+    return True
+
+
+def click_one_cycle_full():
+    """按 FULL 前重新確認戰鬥 URL、ready 與 turn，只點可互動的 .btn-auto，不用座標 fallback。"""
+    check_stop()
+    st = battle_state() or {}
+    if not st:
+        log('！單次流程：按 FULL 前讀不到畫面狀態 -> 停止')
+        return False
+    check_challenge(st)
+    url = st.get('url') or ''
+    if '#raid' not in url or not st.get('ready') or turn_number(st) is None:
+        log('！單次流程：按 FULL 前戰鬥狀態已改變（%s）-> 停止' % url[:100])
+        return False
+    if not click_sel(CFG['full_attack_sel'], jit=2):
+        log('！單次流程：找不到可點的 FULL 按鈕 -> 不點座標，停止')
+        return False
+    return True
+
+
+def _wait_one_cycle_battle(timeout=45.0):
+    """按 OK 後等戰鬥可操作；任何非預期彈窗都直接中止，不代按 OK。"""
+    deadline = time.time() + float(timeout)
+    started = time.time()
+    interval = CFG['poll_min']
+    while True:
+        check_stop()
+        st = battle_state() or {}
+        check_challenge(st)
+        if st.get('ready') and turn_number(st) is not None:
+            return st
+        # 剛按完サポーター OK 時，舊畫面的 OK 可能還在淡出；只把「已在戰鬥 URL
+        # 又跳出彈窗」視為非預期彈窗，避免把正常過場當成錯誤，也不代按任何 OK。
+        if st.get('dialog') and '#raid' in (st.get('url') or '') \
+                and time.time() - started > 0.8:
+            log('！單次流程：按 OK 後出現非預期彈窗，停止（不按 FULL／撤退）')
+            return None
+        now = time.time()
+        if now >= deadline:
+            return None
+        sleep_i(min(interval, max(0.05, deadline - now)))
+        interval = min(interval * CFG['poll_growth'], CFG['poll_max'])
+
+
+def _wait_one_cycle_turn2(timeout=None):
+    """按 FULL AUTO 後等到回合數 >= 2；提前結算、非預期彈窗或超時都回 False。"""
+    if timeout is None:
+        timeout = CFG['battle_turn_wait']
+    timeout = float(timeout)
+    deadline = time.time() + timeout
+    started = time.time()
+    interval = CFG['poll_min']
+    while True:
+        check_stop()
+        st = battle_state() or {}
+        check_challenge(st)
+        url = st.get('url') or ''
+        if st.get('result') or (url and '#raid' not in url):
+            log('！單次流程：TURN 2 前已離開戰鬥／出現結算（%s）-> 停止' % url[:100])
+            return False
+        t = turn_number(st)
+        if t is not None and t >= 2:
+            RT.stats(turn=str(t))
+            return True
+        if st.get('dialog') and time.time() - started > 0.8:
+            log('！單次流程：等 TURN 2 時出現非預期彈窗 -> 停止（不按任何 OK）')
+            return False
+        now = time.time()
+        if now >= deadline:
+            log('！單次流程：等了 %.0f 秒仍未到 TURN 2 -> 停止' % timeout)
+            return False
+        sleep_i(min(interval, max(0.05, deadline - now)))
+        interval = min(interval * CFG['poll_growth'], CFG['poll_max'])
+
+
+def _reload_one_cycle_turn2(timeout=45.0):
+    """到 TURN 2 後 reload 停掉 FULL AUTO，再等回到可操作的 TURN >= 2 戰鬥畫面。"""
+    check_stop()
+    before = document_token()
+    reload('one-cycle: TURN 2 -> reload 停 FULL AUTO')
+    if before is not None and not wait_new_document(before, timeout):
+        log('！單次流程：reload 後等不到新的 document')
+        return None
+    st = wait_battle_ready(timeout, honor_safe_stop=False)
+    if not st:
+        log('！單次流程：reload 後等不到可操作的戰鬥畫面')
+        return None
+    turn = turn_number(st)
+    url = st.get('url') or ''
+    if '#raid' not in url or turn is None or turn < 2:
+        log('！單次流程：reload 後狀態不是 TURN >= 2 的戰鬥畫面（TURN %s，%s）'
+            % (turn, url[:100]))
+        return None
+    log('單次流程：reload 後 FULL AUTO 已停，TURN %s 可操作' % turn)
+    return st
+
+
+def _open_raid_menu_and_click_retreat(timeout=30.0):
+    """打開右上角戰鬥 menu 並點擊撤退。
+
+    full-auto 的招式／敵方行動會用覆蓋層（active-mask）暫時擋住整個畫面；
+    點擊可能在送出 mouse 事件的瞬間被它接走。若沒開成選單，就等按鈕下一次
+    真的可點時再試，不在被遮住時硬點，也不改用座標猜。
+    """
+    check_stop()
+    deadline = time.time() + float(timeout)
+    last_menu_click = 0.0
+    logged = False
+    while True:
+        check_stop()
+        point = retreat_menu_point()
+        if point:
+            return click_viewport(int(point['x']), int(point['y']), jit=2,
+                                  label='menu:撤退')
+        now = time.time()
+        if now >= deadline:
+            log('！單次流程：等了 %.0f 秒仍無法打開戰鬥選單並點到撤退' % timeout)
+            return False
+        menu_point = raid_menu_point()
+        if menu_point and now - last_menu_click >= 1.2:
+            if not logged:
+                log('單次流程：打開右上角戰鬥選單')
+                logged = True
+            # TURN 2 已先 reload 停掉 FULL AUTO，理應沒有動畫遮罩；仍只在
+            # 按鈕真的可點時才點，沒開成選單就等一會兒再試。
+            if click_viewport(int(menu_point['x']), int(menu_point['y']), jit=2,
+                              label='menu:open'):
+                last_menu_click = time.time()
+                popup_deadline = min(deadline, time.time() + 1.5)
+                while time.time() < popup_deadline:
+                    check_stop()
+                    sleep_i(rnd(0.12, 0.22))
+                    point = retreat_menu_point()
+                    if point:
+                        return click_viewport(int(point['x']), int(point['y']), jit=2,
+                                              label='menu:撤退')
+        sleep_i(rnd(0.2, 0.35))
+
+
+def _wait_retreat_confirm_or_left(timeout=10.0):
+    """等含「撤退」字樣的確認 OK，或已經離開戰鬥 URL。回傳 (狀態, 座標)。"""
+    deadline = time.time() + float(timeout)
+    while True:
+        check_stop()
+        sleep_i(rnd(0.25, 0.4))
+        st = battle_state() or {}
+        check_challenge(st)
+        if one_cycle_retired():
+            return 'left', None
+        url = st.get('url') or ''
+        if url and '#raid' not in url:
+            return 'left', None
+        point = retreat_confirm_point()
+        if point:
+            return 'confirm', point
+        if time.time() >= deadline:
+            return 'timeout', None
+
+
+def _wait_left_battle(timeout=20.0):
+    deadline = time.time() + float(timeout)
+    while True:
+        check_stop()
+        sleep_i(rnd(0.25, 0.4))
+        st = battle_state() or {}
+        check_challenge(st)
+        if one_cycle_retired():
+            return True
+        url = st.get('url') or ''
+        if url and '#raid' not in url:
+            return True
+        if time.time() >= deadline:
+            return False
+
+
+def _open_one_cycle_result_once(timeout=15.0):
+    """開啟一次指定的結果連結，為「重試直到真的再次進場」做準備。"""
+    check_stop()
+    log('單次流程：開啟結果連結 %s' % ONE_CYCLE_RESULT_URL)
+    try:
+        cur = page_url() or ''
+    except (CaptchaDetected, StopRequested):
+        raise
+    except Exception:
+        cur = ''
+    if cur.startswith(ONE_CYCLE_RESULT_URL):
+        before = document_token()
+        reload('one-cycle: 重開結果連結')
+        if before is not None and not wait_new_document(before, timeout):
+            log('！單次流程：重開結果連結後等不到新的 document')
+            return False
+        sleep_i(rnd(0.8, 1.2))
+    else:
+        cdp_call('Page.navigate', {'url': ONE_CYCLE_RESULT_URL}, timeout=30)
+        note('navigate', url=ONE_CYCLE_RESULT_URL)
+        deadline = time.time() + float(timeout)
+        while True:
+            check_stop()
+            sleep_i(rnd(0.35, 0.55))
+            try:
+                cur = page_url() or ''
+            except (CaptchaDetected, StopRequested):
+                raise
+            except Exception:
+                cur = ''
+            if cur.startswith(ONE_CYCLE_RESULT_URL):
+                break
+            if time.time() >= deadline:
+                log('！單次流程：結果連結等不到結果頁（%s）' % cur[:100])
+                return False
+        sleep_i(rnd(0.8, 1.2))
+    try:
+        check_challenge(battle_state() or {})
+        read_text()
+    except (CaptchaDetected, StopRequested):
+        raise
+    except Exception as e:
+        log('單次流程：讀取結果頁時略過一次錯誤', repr(e))
+    check_stop()
+    sleep_i(rnd(1.0, 1.4))
+    return True
+
+
+def _finish_one_cycle_after_retreat():
+    log('單次流程：已確認撤退（%s）' % (page_url() or ''))
+    return '單次流程完成：進場 → FULL AUTO → TURN 2 → 撤退'
+
+
+def run_one_cycle(url=None, loop=False):
+    """單次（或循環）流程：開指定頁 → サポーター OK → FULL AUTO 到 TURN 2 → 撤退。
+
+    每一步都以實際畫面文字／可點元素確認為前提；任何一步不確定就停手回傳中止原因，
+    不盲目重點或按其他彈窗的 OK。中途按「立即停止」由 check_stop 立刻拋出；
+    「安全停止」會做完目前這一輪（到 TURN 2、撤退完）才結束。
+    loop=True 時一輪完成後自動重開下一輪，直到使用者停止或任一步中止。
+    """
+    target = url or ONE_CYCLE_URL
+    if not one_cycle_url_parts(target):
+        log('！單次流程：目標網址格式不允許（只接受 #quest/supporter/<關卡ID>/<難度>）：%r'
+            % (target,))
+        return '單次流程未開始：目標網址格式不允許'
+    set_phase('one_cycle')
+    check_stop()
+    # 不從別人的戰鬥中動手：避免把正在打的 raid 導航掉。
+    try:
+        st = _battle_state_raw()
+    except Exception as e:
+        log('！單次流程：讀不到目前畫面 -> 不執行', repr(e))
+        return '單次流程未開始：讀不到目前畫面'
+    if not isinstance(st, dict) or not st:
+        log('！單次流程：目前畫面狀態是空的 -> 不執行')
+        return '單次流程未開始：讀不到目前畫面'
+    check_challenge(st)
+    cur = st.get('url') or ''
+    try:
+        gbf_ok = bool(is_gbf_page())
+    except (CaptchaDetected, StopRequested):
+        raise
+    except Exception:
+        gbf_ok = False
+    if not gbf_ok:
+        log('！單次流程：目前不是 GBF 分頁 -> 不執行')
+        return '單次流程未開始：目前不是 GBF 分頁'
+    if ('#raid' in cur or '#result' in cur or st.get('result') or st.get('ready')
+            or st.get('dialog') or st.get('turn') is not None):
+        log('！單次流程：目前畫面不是安全的首頁／列表狀態（%s）-> 不執行' % cur[:100])
+        return '單次流程未開始：目前畫面不是安全的首頁或列表'
+
+    rounds = 0
+    last_success = None
+    entry_failures = {
+        '單次流程未開始：等不到サポーター畫面',
+        '單次流程未開始：找不到 OK',
+        '單次流程中止：等不到戰鬥畫面',
+    }
+    while True:
+        check_stop()
+        if rounds == 0:
+            result = _run_one_cycle_round(target)
+        else:
+            if stop_requested():
+                log('收到安全停止：已做完 %d 輪，停止再進下一輪' % rounds)
+                return last_success
+            if not _open_one_cycle_result_once():
+                return '單次流程中止：無法開啟結果連結'
+            log('單次循環：已開結果連結，嘗試再次進場（第 %d 輪）' % (rounds + 1))
+            result = _run_one_cycle_round(target)
+        if result.startswith('單次流程完成'):
+            rounds += 1
+            last_success = result
+            log('單次流程：第 %d 輪完成（進場 → FULL AUTO → TURN 2 → 撤退）' % rounds)
+            if not loop:
+                return result
+            continue
+        if rounds > 0 and result in entry_failures:
+            log('單次流程：進場尚未觸發（%s）-> 再開結果連結重試' % result)
+            continue
+        return result
+
+
+def _run_one_cycle_round(target):
+    """執行一輪（呼叫前必須已確認目前不是戰鬥中、可以安全導航）。"""
+    log('單次流程開始：先清空分頁，再開啟', target)
+    cdp_call('Page.navigate', {'url': 'about:blank'}, timeout=30)
+    note('navigate', url='about:blank')
+    deadline = time.time() + 10.0
+    while True:
+        check_stop()
+        try:
+            cur = page_url() or ''
+        except (CaptchaDetected, StopRequested):
+            raise
+        except Exception:
+            cur = ''
+        if cur.startswith('about:blank'):
+            break
+        if time.time() >= deadline:
+            log('！單次流程：無法清空目前分頁 -> 不前往目標')
+            return '單次流程未開始：無法清空目前分頁'
+        sleep_i(rnd(0.1, 0.2))
+
+    cdp_call('Page.navigate', {'url': target}, timeout=30)
+    note('navigate', url=target)
+    log('單次流程：已開啟目標，等待サポーター畫面')
+    txt = _wait_one_cycle_supporter(target, 45.0)
+    if txt is None:
+        log('！單次流程：等不到サポーター畫面 -> 不送任何輸入')
+        return '單次流程未開始：等不到サポーター畫面'
+    log('單次流程：サポーター画面 -> OK')
+    if not click_one_cycle_supporter_ok(target):
+        log('！單次流程：找不到目標關卡可點的 OK -> 停止')
+        return '單次流程未開始：找不到 OK'
+    st = _wait_one_cycle_battle(45.0)
+    if not st:
+        log('！單次流程：按 OK 後等不到 FULL 可用的戰鬥畫面 -> 停止（沒有按 FULL／撤退）')
+        return '單次流程中止：等不到戰鬥畫面'
+    log('單次流程：戰鬥畫面 ready（TURN %s）-> 按 FULL AUTO，等 TURN 2' % st.get('turn'))
+    if not click_one_cycle_full():
+        log('！單次流程：按 FULL 前確認失敗 -> 停止（沒有開選單／撤退）')
+        return '單次流程中止：找不到 FULL 按鈕'
+    if not _wait_one_cycle_turn2():
+        log('！單次流程：未到 TURN 2（提前結算／超時／非預期畫面）-> 不開選單撤退，停止')
+        return '單次流程中止：未到 TURN 2'
+    check_stop()
+    log('單次流程：已到 TURN 2 -> reload 停 FULL AUTO')
+    st = _reload_one_cycle_turn2(45.0)
+    if not st:
+        log('！單次流程：reload 後等不到可操作的 TURN >= 2 戰鬥畫面 -> 停止（不開 menu／不撤退）')
+        return '單次流程中止：reload 後等不到 TURN 2 戰鬥畫面'
+    log('單次流程：開右上角 menu -> 撤退')
+    if not _open_raid_menu_and_click_retreat():
+        log('！單次流程：未能打開戰鬥選單並點到撤退 -> 停止')
+        return '單次流程中止：無法點擊撤退'
+    state, point = _wait_retreat_confirm_or_left(10.0)
+    if state == 'left':
+        return _finish_one_cycle_after_retreat()
+    if state != 'confirm':
+        log('！單次流程：等不到「撤退しますか」確認視窗 -> 不按 OK，停止')
+        return '單次流程中止：等不到撤退確認視窗'
+    if not click_viewport(int(point['x']), int(point['y']), jit=2,
+                          label='retreat confirm OK'):
+        log('！單次流程：撤退確認 OK 點不到 -> 停止')
+        return '單次流程中止：撤退確認 OK 點不到'
+    log('單次流程：已按下撤退確認彈窗的 OK（只按一次）')
+    if _wait_left_battle(20.0):
+        return _finish_one_cycle_after_retreat()
+    log('！單次流程：送出確認後仍未離開戰鬥 -> 停止，不再補點')
+    return '單次流程中止：確認後仍未離開戰鬥'
+
+
 # ===================== 一次完整的執行（CLI 與 Web UI 共用）=====================
 SESSION_DEFAULTS = {
     'port': None, 'chrome': None, 'profile_dir': None, 'url': None,
     'list_url': None, 'no_launch': False, 'launch_timeout': 45.0,
     'dry': False, 'no_cleanup': False, 'keep_chrome': False,
-    'notify': False, 'max_battles': 0, 'skip_cutin': True,
+    'notify': False, 'max_battles': 0, 'skip_cutin': True, 'assist_preset': 1,
+    'one_cycle': False, 'one_cycle_loop': False, 'one_cycle_url': None,
 }
 
 
@@ -1890,8 +2606,11 @@ def session_options(values=None):
         out['launch_timeout'] = float(out['launch_timeout'] or 45.0)
     except (TypeError, ValueError):
         out['launch_timeout'] = 45.0
-    for key in ('dry', 'no_cleanup', 'keep_chrome', 'notify', 'skip_cutin', 'no_launch'):
+    for key in ('dry', 'no_cleanup', 'keep_chrome', 'notify', 'skip_cutin', 'no_launch',
+                'one_cycle', 'one_cycle_loop'):
         out[key] = bool(out[key])
+    out['one_cycle_url'] = normalize_one_cycle_url(out.get('one_cycle_url'))
+    out['assist_preset'] = normalize_assist_preset(out.get('assist_preset'))
     return out
 
 
@@ -1902,12 +2621,13 @@ def run_session(opts=None):
     —— UI 需要的是「結束原因」，不是 traceback。
     """
     global PORT, LIST_URL, TARGET_ID, KEEP_CHROME, MAX_BATTLES, SKIP_CUTIN
-    global STOPPED, BATTLES_DONE
+    global STOPPED, BATTLES_DONE, ASSIST_PRESET
 
     o = session_options(opts)
     STOPPED = False
     BATTLES_DONE = 0
     SKIP_CUTIN = o['skip_cutin']
+    ASSIST_PRESET = o['assist_preset']
     KEEP_CHROME = o['keep_chrome']
     MAX_BATTLES = o['max_battles']
     CFG['notify_popup'] = o['notify']
@@ -1925,6 +2645,12 @@ def run_session(opts=None):
         bind(PORT)
         RT.set_chrome(connected=True)
         log('connected target', TARGET_ID, page_title(), page_url())
+
+        if o['one_cycle']:
+            reason = run_one_cycle(url=o.get('one_cycle_url'),
+                                   loop=o['one_cycle_loop']) or '單次流程完成'
+            abnormal = reason.startswith(('單次流程中止', '單次流程未開始'))
+            return reason
 
         if o['list_url']:
             LIST_URL = o['list_url']
@@ -2027,6 +2753,8 @@ def main():
                         help='打到這麼多場就正常結束（0 = 不限；做有界測試用）')
     parser.add_argument('--no-skip-cutin', action='store_true',
                         help='關閉長動畫跳過（預設會偵測到 cut-in 就 reload）')
+    parser.add_argument('--assist-preset', type=int, choices=ASSIST_PRESETS, default=1,
+                        help='救援設定 1／2／3／4（預設 1：不篩名稱／HP／人數，直接進第一張）')
     parser.add_argument('--config', help='設定檔路徑（預設 ./config.json；不存在就用內建預設值）')
     args = parser.parse_args()
 

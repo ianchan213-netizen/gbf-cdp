@@ -222,6 +222,10 @@ def main():
             'document.getElementById("btn-stop-now").disabled'))
         check('閒置時「暫停」停用', browser.ev(
             'document.getElementById("btn-pause").disabled'))
+        check('閒置時單次流程按鈕可以按', browser.ev(
+            '!document.getElementById("btn-one-cycle").disabled'))
+        check('閒置時循環流程按鈕可以按', browser.ev(
+            '!document.getElementById("btn-one-cycle-loop").disabled'))
         check('停止現場卡片是隱藏的', browser.ev(
             'document.getElementById("stop-card").hidden'))
 
@@ -294,6 +298,10 @@ def main():
             'document.getElementById("btn-start").disabled'))
         check('執行中「安全停止」可以按', browser.ev(
             '!document.getElementById("btn-stop-safe").disabled'))
+        check('執行中單次流程按鈕停用', browser.ev(
+            'document.getElementById("btn-one-cycle").disabled'))
+        check('執行中循環流程按鈕停用', browser.ev(
+            'document.getElementById("btn-one-cycle-loop").disabled'))
         if shots:
             browser.screenshot(os.path.join(shots, 'control.png'))
 
@@ -329,6 +337,14 @@ def main():
           true;
         ''')
         check('啟動表單有「列表 URL」欄位', browser.ev('!!document.getElementById("opt-list-url")'))
+        check('救援設定下拉預設為 1', browser.ev(
+            'document.getElementById("opt-assist-preset").value') == '1',
+            repr(browser.ev('document.getElementById("opt-assist-preset").value')))
+        check('單次流程網址欄位預設為指定關卡', browser.ev(
+            'document.getElementById("one-cycle-url").value') ==
+              'https://game.granbluefantasy.jp/#quest/supporter/104061/3',
+              repr(browser.ev('document.getElementById("one-cycle-url").value')))
+        browser.ev('document.getElementById("opt-assist-preset").value = "3"')
         # 前面把 RT 設成「執行中」，前端要等 SSE 把 running=false 推過來才會啟用按鈕
         check('停止後「開始」重新啟用', browser.wait_for(
             '!document.getElementById("btn-start").disabled', timeout=10),
@@ -351,12 +367,76 @@ def main():
         payload = browser.ev(
             'window.__sent.length ? JSON.parse(window.__sent[0].body).list_url : null')
         check('填對時 list_url 會跟著 POST /api/start 送出去', payload == good, repr(payload))
+        preset_payload = browser.ev(
+            'window.__sent.length ? JSON.parse(window.__sent[0].body).assist_preset : null')
+        check('救援設定 3 會跟著 POST /api/start 送出去', preset_payload == 3,
+              repr(preset_payload))
         check('start 的 payload 也帶了其他選項',
               browser.ev('window.__sent.length ? '
                          'Object.keys(JSON.parse(window.__sent[0].body)).length : 0') >= 7,
               repr(browser.ev('window.__sent.length ? '
                               'JSON.parse(window.__sent[0].body) : null')))
-        browser.ev('window.fetch = window.__origFetch; document.getElementById("opt-list-url").value = ""; true;')
+        custom_url = 'https://game.granbluefantasy.jp/#quest/supporter/123456/2'
+        browser.ev('document.getElementById("one-cycle-url").value = %s' % json.dumps(custom_url))
+        browser.wait_for('!document.getElementById("btn-one-cycle").disabled', timeout=10)
+        browser.ev('window.__sent = []; document.getElementById("btn-one-cycle").click(); true;')
+        time.sleep(0.4)
+        check('單次流程按鈕會 POST /api/one_cycle',
+              browser.ev('window.__sent.length ? '
+                         'window.__sent[0].url.indexOf("/api/one_cycle") >= 0 : false'),
+              repr(browser.ev('window.__sent.map(function (x) { return x.url; })')))
+        check('單次流程按鈕送出 loop=false 與自訂網址（不沿用控制頁選項）',
+              browser.ev('window.__sent.length ? '
+                         '(function (b) { return b.loop === false && b.url === %s; })'
+                         '(JSON.parse(window.__sent[0].body)) : false' % json.dumps(custom_url)),
+              repr(browser.ev('window.__sent.length ? window.__sent[0].body : null')))
+        browser.wait_for('!document.getElementById("btn-one-cycle-loop").disabled', timeout=10)
+        browser.ev('document.getElementById("btn-one-cycle-loop").click(); true;')
+        time.sleep(0.4)
+        check('循環流程按鈕送出 /api/one_cycle、loop=true 與自訂網址',
+              browser.ev('window.__sent.some(function (x) { '
+                         'return x.url.indexOf("/api/one_cycle") >= 0 && x.body && '
+                         'JSON.parse(x.body).loop === true && '
+                         'JSON.parse(x.body).url === %s; })' % json.dumps(custom_url)),
+              repr(browser.ev('window.__sent.map(function (x) { return [x.url, x.body]; })')))
+        browser.ev('window.fetch = window.__origFetch; document.getElementById("opt-list-url").value = "";'
+                   ' document.getElementById("opt-assist-preset").value = "1"; true;')
+
+        # ---- 控制頁執行選項：重新整理後要從 localStorage 還原 ----
+        browser.ev('document.getElementById("opt-list-url").value = %s' % json.dumps(good))
+        browser.ev('''
+          document.getElementById("opt-assist-preset").value = "4";
+          document.getElementById("opt-notify").checked = true;
+          document.getElementById("opt-skip-cutin").checked = false;
+          document.getElementById("opt-max-battles").value = "7";
+          document.getElementById("opt-notify").dispatchEvent(
+            new Event("change", {bubbles: true}));
+          window.__gbfPersistMarker = 1;
+          true;
+        ''')
+        check('控制頁選項已寫入 localStorage', browser.ev(
+            '!!localStorage.getItem("gbf_start_options_v1")'))
+        browser.session.send('Page.reload', {})
+        reloaded = browser.wait_for(
+            'document.readyState === "complete" && window.__gbfPersistMarker === undefined',
+            timeout=15)
+        check('重新整理後頁面重新載入完成', reloaded)
+        check('重新整理後救援設定 4、列表 URL 與自訂流程網址被記住', browser.ev(
+            'document.getElementById("opt-assist-preset").value === "4" && '
+            'document.getElementById("opt-list-url").value === %s && '
+            'document.getElementById("one-cycle-url").value === %s'
+            % (json.dumps(good), json.dumps(custom_url))),
+            repr(browser.ev('({preset: document.getElementById("opt-assist-preset").value, '
+                            'url: document.getElementById("opt-list-url").value, '
+                            'cycle: document.getElementById("one-cycle-url").value})')))
+        check('重新整理後勾選項與最多場數被記住', browser.ev(
+            '!document.getElementById("opt-skip-cutin").checked && '
+            'document.getElementById("opt-notify").checked && '
+            '!document.getElementById("opt-dry").checked && '
+            'document.getElementById("opt-max-battles").value === "7"'),
+            repr(browser.ev('({skip: document.getElementById("opt-skip-cutin").checked, '
+                            'notify: document.getElementById("opt-notify").checked, '
+                            'max: document.getElementById("opt-max-battles").value})')))
 
         # ---- 前端 console 不該有錯誤 ----
         errors = browser.errors()

@@ -358,13 +358,16 @@ class GameLogicTests(unittest.TestCase):
         self._tab = g.TAB
         self._vp = g._VP[0]
         self._list_url = g.LIST_URL
+        self._preset = g.ASSIST_PRESET
         g._VP[0] = (646, 972)
         g.LIST_URL = 'https://game.granbluefantasy.jp/#quest/assist'
+        g.ASSIST_PRESET = 4
 
     def tearDown(self):
         g.TAB = self._tab
         g._VP[0] = self._vp
         g.LIST_URL = self._list_url
+        g.ASSIST_PRESET = self._preset
 
     # ---- 輸入 ----
     def test_click_sends_full_trusted_mouse_sequence_in_viewport(self):
@@ -549,6 +552,678 @@ class GameLogicTests(unittest.TestCase):
              mock.patch.object(g, 'click_data_name', return_value=True), \
              mock.patch.object(g.time, 'sleep'):
             self.assertEqual(g.clear_unclaimed(), 2)
+
+
+# ===================== 救援設定 1／2／3／4 =====================
+class AssistPresetTests(unittest.TestCase):
+    def setUp(self):
+        self._tab = g.TAB
+        self._preset = g.ASSIST_PRESET
+        g.TAB = FakeTab()
+
+    def tearDown(self):
+        g.TAB = self._tab
+        g.ASSIST_PRESET = self._preset
+
+    def test_selector_uses_the_selected_slot(self):
+        for n in (1, 2, 3, 4):
+            self.assertEqual(g.assist_preset_selector(n),
+                             '.btn-search-switch.slot%d' % n)
+
+    def test_raid_names_are_independently_configurable_per_preset(self):
+        self.assertEqual(g.assist_raid_name(1), '')
+        self.assertEqual(g.assist_raid_name(2), '邂逅、黒銀の翼HL')
+        self.assertEqual(g.assist_raid_name(3), '禁望：ナロフィルミダス')
+        self.assertEqual(g.assist_raid_name(4), 'シエテＨＬ')
+        with mock.patch.dict(g.CFG, {'raid_2': '二號測試', 'raid_3': '三號測試',
+                                     'raid_4': '四號測試'}):
+            self.assertEqual(g.assist_raid_name(2), '二號測試')
+            self.assertEqual(g.assist_raid_name(3), '三號測試')
+            self.assertEqual(g.assist_raid_name(4), '四號測試')
+            for n in (2, 3, 4):
+                g.ASSIST_PRESET = n
+                g.list_cards()
+                self.assertIn(g.assist_raid_name(n), g.TAB.expressions[-1])
+
+    def test_session_options_accept_only_1_2_3_4(self):
+        for n in (1, 2, 3, 4):
+            self.assertEqual(g.session_options({'assist_preset': n})['assist_preset'], n)
+            self.assertEqual(g.session_options({'assist_preset': str(n)})['assist_preset'], n)
+        for bad in (0, 5, -1, 'x', None):
+            self.assertEqual(g.session_options({'assist_preset': bad})['assist_preset'], 1)
+        self.assertEqual(g.session_options({})['assist_preset'], 1)
+
+    def test_list_cards_can_skip_the_name_filter(self):
+        g.TAB = FakeTab(cards=[{'i': 0, 'name': '別のボス', 'count': 6, 'hp': 0.0,
+                                'time': '00:10:00', 'request': '', 'top': 0, 'bottom': 100}])
+        cards = g.list_cards(match_name=False)
+        self.assertEqual(cards[0]['name'], '別のボス')
+        expr = g.TAB.expressions[-1]
+        self.assertIn('const MATCH_NAME = false', expr)
+        self.assertIn('if (MATCH_NAME && RAID', expr)
+        g.list_cards()
+        self.assertIn('const MATCH_NAME = true', g.TAB.expressions[-1])
+
+    def test_fingerprint_ignores_position_but_detects_a_changed_request(self):
+        old = [{'i': 0, 'name': 'A', 'count': 1, 'hp': 90.0,
+                'time': '00:10:00', 'request': 'old', 'top': 0, 'bottom': 100}]
+        scrolled = [dict(old[0], top=500, bottom=600)]
+        changed = [dict(old[0], request='new')]
+        self.assertEqual(g.list_fingerprint(old), g.list_fingerprint(scrolled))
+        self.assertNotEqual(g.list_fingerprint(old), g.list_fingerprint(changed))
+
+    def test_fast_wait_returns_first_new_card_regardless_of_name_hp_count(self):
+        old = [{'i': 0, 'name': '舊本', 'count': 1, 'hp': 99.0,
+                'time': '00:10:00', 'request': 'old', 'top': 0, 'bottom': 100}]
+        first_new = {'i': 2, 'name': '完全不同的名字', 'count': 6, 'hp': None,
+                     'time': '00:05:00', 'request': 'first', 'top': 200, 'bottom': 300}
+        second_new = {'i': 3, 'name': '第二個', 'count': 1, 'hp': 100.0,
+                      'time': '00:05:00', 'request': 'second', 'top': 300, 'bottom': 400}
+        replies = [old, old, [first_new, second_new]]
+        seen = []
+
+        def fake_cards(match_name=True):
+            seen.append(match_name)
+            return replies.pop(0)
+
+        with mock.patch.object(g, 'list_cards', side_effect=fake_cards), \
+             mock.patch.object(g, 'battle_state', return_value={}), \
+             mock.patch.object(g, 'sleep_i', return_value=True), \
+             mock.patch.object(g, 'check_stop'):
+            state, cand = g.wait_fresh_candidate(g.list_fingerprint(old))
+        self.assertEqual(state, 'candidate')
+        self.assertEqual(cand['i'], 2)       # 第一張，沒有依 HP／人數／名稱排序或排除
+        self.assertEqual(seen, [False, False, False])
+
+    def test_fast_wait_times_out_when_the_list_never_changes(self):
+        old = [{'i': 0, 'name': '舊本', 'count': 1, 'hp': 99.0,
+                'time': '00:10:00', 'request': 'old', 'top': 0, 'bottom': 100}]
+        clock = {'t': 0.0}
+
+        def tick():
+            clock['t'] += 0.5
+            return clock['t']
+
+        with mock.patch.object(g, 'list_cards', return_value=old), \
+             mock.patch.object(g, 'battle_state', return_value={}), \
+             mock.patch.object(g, 'sleep_i', return_value=True), \
+             mock.patch.object(g, 'check_stop'), \
+             mock.patch.object(g.time, 'time', side_effect=tick):
+            state, cand = g.wait_fresh_candidate(g.list_fingerprint(old), timeout=1.0)
+        self.assertEqual(state, 'timeout')
+        self.assertIsNone(cand)
+
+    def test_ensure_preset_skips_a_click_when_target_is_already_active(self):
+        with mock.patch.object(g, 'preset_state',
+                               return_value={'found': True, 'active': True,
+                                             'supported': True}), \
+             mock.patch.object(g, 'click_sel') as click:
+            self.assertEqual(g.ensure_assist_preset(2), 'active')
+        click.assert_not_called()
+
+    def test_ensure_preset_clicks_then_waits_for_active_marker(self):
+        states = [
+            {'found': True, 'active': False, 'supported': True},
+            {'found': True, 'active': False, 'supported': True},
+            {'found': True, 'active': True, 'supported': True},
+        ]
+        with mock.patch.object(g, 'preset_state', side_effect=states), \
+             mock.patch.object(g, 'click_sel', return_value=True) as click, \
+             mock.patch.object(g, 'sleep_i', return_value=True), \
+             mock.patch.object(g, 'check_stop'):
+            self.assertEqual(g.ensure_assist_preset(3), 'switched')
+        click.assert_called_once_with('.btn-search-switch.slot3')
+
+    def test_ensure_preset_falls_back_when_no_active_marker_is_available(self):
+        state = {'found': True, 'active': False, 'supported': False}
+        with mock.patch.object(g, 'preset_state', return_value=state), \
+             mock.patch.object(g, 'click_sel', return_value=True) as click, \
+             mock.patch.object(g, 'sleep_i', return_value=True) as sleep, \
+             mock.patch.object(g, 'log'):
+            self.assertEqual(g.ensure_assist_preset(1), 'switched')
+        click.assert_called_once_with('.btn-search-switch.slot1')
+        self.assertTrue(0.45 <= sleep.call_args.args[0] <= 0.75)
+
+    def test_ensure_preset_handles_missing_button_and_unconfirmed_state(self):
+        with mock.patch.object(g, 'preset_state', return_value={'found': False}), \
+             mock.patch.object(g, 'click_sel') as click:
+            self.assertEqual(g.ensure_assist_preset(1), 'missing')
+        click.assert_not_called()
+
+        states = [{'found': True, 'active': False, 'supported': True}] * 100
+        with mock.patch.object(g, 'preset_state', side_effect=states), \
+             mock.patch.object(g, 'click_sel', return_value=True), \
+             mock.patch.object(g, 'sleep_i', return_value=True), \
+             mock.patch.object(g, 'check_stop'):
+            self.assertEqual(g.ensure_assist_preset(1, timeout=0.2), 'unconfirmed')
+
+    def test_run_preset1_uses_fast_path_and_does_not_full_scan(self):
+        g.ASSIST_PRESET = 1
+        g.TAB = FakeTab()
+        g.STOPPED = False
+        cand = {'i': 7, 'name': '不看名字', 'count': 6, 'hp': None,
+                'time': '00:01:00', 'request': 'first', 'top': 200, 'bottom': 300}
+        old_cards = [{'i': 0, 'name': '舊的', 'count': 2, 'hp': 80.0,
+                      'time': '00:02:00', 'request': 'old', 'top': 0, 'bottom': 100}]
+        list_calls = []
+
+        def fake_cards(match_name=True):
+            list_calls.append(match_name)
+            return list(old_cards)
+
+        with mock.patch.object(g, 'is_gbf_page', return_value=True), \
+             mock.patch.object(g, 'scroll_top'), \
+             mock.patch.object(g, 'sleep_i', return_value=True), \
+             mock.patch.object(g, 'read_text', return_value=LIST_TXT), \
+             mock.patch.object(g, 'ensure_assist_preset', return_value='active'), \
+             mock.patch.object(g, 'list_cards', side_effect=fake_cards), \
+             mock.patch.object(g, 'click_sel', return_value=True) as click, \
+             mock.patch.object(g, 'wait_fresh_candidate',
+                               return_value=('candidate', cand)) as fast_wait, \
+             mock.patch.object(g, 'click_card', side_effect=g.StopRequested('測試')) as click_card, \
+             mock.patch.object(g, 'find_candidate_on_list') as full_scan, \
+             mock.patch.object(g, 'log'):
+            g.run(dry=False)
+        full_scan.assert_not_called()
+        self.assertEqual(list_calls, [False])
+        fast_wait.assert_called_once_with(g.list_fingerprint(old_cards))
+        click.assert_called_with(g.CFG['refresh_sel'])
+        click_card.assert_called_once_with(7)
+
+    def test_run_preset2_3_4_keep_the_old_scan_path(self):
+        for n in (2, 3, 4):
+            with self.subTest(preset=n):
+                g.ASSIST_PRESET = n
+                g.TAB = FakeTab()
+                g.STOPPED = False
+                cand = {'i': 4, 'name': g.CFG['raid_%d' % n], 'count': 1, 'hp': 95.0,
+                        'time': '00:02:00', 'request': 'old-rule', 'top': 100, 'bottom': 200}
+                with mock.patch.object(g, 'is_gbf_page', return_value=True), \
+                     mock.patch.object(g, 'scroll_top'), \
+                     mock.patch.object(g, 'sleep_i', return_value=True), \
+                     mock.patch.object(g, 'read_text',
+                                       side_effect=[LIST_TXT, LIST_TXT + '新しいカード\n']), \
+                     mock.patch.object(g, 'ensure_assist_preset', return_value='active'), \
+                     mock.patch.object(g, 'click_sel', return_value=True), \
+                     mock.patch.object(g, 'wait_fresh_candidate') as fast_wait, \
+                     mock.patch.object(g, 'find_candidate_on_list',
+                                       return_value=cand) as full_scan, \
+                     mock.patch.object(g, 'click_card',
+                                       side_effect=g.StopRequested('測試')), \
+                     mock.patch.object(g, 'log'):
+                    g.run(dry=False)
+                fast_wait.assert_not_called()
+                full_scan.assert_called_once_with()
+
+
+# ===================== 單次流程：進場 → FULL AUTO → 撤退 =====================
+class OneCycleTests(unittest.TestCase):
+    def setUp(self):
+        self._tab = g.TAB
+
+    def tearDown(self):
+        g.TAB = self._tab
+
+    def test_default_target_is_the_requested_supporter_url(self):
+        self.assertEqual(
+            g.ONE_CYCLE_URL,
+            'https://game.granbluefantasy.jp/#quest/supporter/104061/3')
+
+    def test_target_url_validation_and_supporter_ok_selector_derivation(self):
+        custom = 'https://game.granbluefantasy.jp/#quest/supporter/123456/2/'
+        self.assertEqual(g.normalize_one_cycle_url(g.ONE_CYCLE_URL), g.ONE_CYCLE_URL)
+        self.assertEqual(g.normalize_one_cycle_url(custom),
+                         'https://game.granbluefantasy.jp/#quest/supporter/123456/2')
+        self.assertEqual(g.one_cycle_supporter_ok_selector(custom),
+                         '.btn-usual-ok[data-quest-id="123456"][data-type-id="2"]')
+        for bad in (
+                'http://game.granbluefantasy.jp/#quest/supporter/1/2',
+                'https://evil.example/#quest/supporter/1/2',
+                'https://game.granbluefantasy.jp/#quest/index/0/0/1',
+                'https://game.granbluefantasy.jp/#quest/supporter/abc/3',
+                'https://game.granbluefantasy.jp/#quest/supporter/1/2?x=1',
+                'https://game.granbluefantasy.jp/#quest/supporter/1/2/3',
+                'javascript:alert(1)'):
+            self.assertIsNone(g.normalize_one_cycle_url(bad), repr(bad))
+
+    def test_invalid_target_url_is_rejected_before_any_io(self):
+        with mock.patch.object(g, '_battle_state_raw') as probe, \
+             mock.patch.object(g, 'cdp_call') as nav, \
+             mock.patch.object(g, 'log'):
+            reason = g.run_one_cycle(url='https://game.granbluefantasy.jp/#quest/index/0/0/1')
+        self.assertIn('網址格式不允許', reason)
+        probe.assert_not_called()
+        nav.assert_not_called()
+
+    def test_refuses_to_navigate_away_from_an_active_battle(self):
+        with mock.patch.object(g, '_battle_state_raw',
+                               return_value={'url': 'https://game.granbluefantasy.jp/#raid/1',
+                                             'ready': True}), \
+             mock.patch.object(g, 'is_gbf_page', return_value=True), \
+             mock.patch.object(g, 'cdp_call') as nav, \
+             mock.patch.object(g, 'log'):
+            reason = g.run_one_cycle()
+        self.assertIn('不是安全', reason)
+        nav.assert_not_called()
+
+    def test_refuses_when_initial_probe_fails_or_page_is_not_safe(self):
+        with mock.patch.object(g, '_battle_state_raw', side_effect=RuntimeError('boom')), \
+             mock.patch.object(g, 'cdp_call') as nav, \
+             mock.patch.object(g, 'log'):
+            reason = g.run_one_cycle()
+        self.assertIn('讀不到目前畫面', reason)
+        nav.assert_not_called()
+
+        with mock.patch.object(g, '_battle_state_raw', return_value={
+                'url': 'https://game.granbluefantasy.jp/#quest/index/0/0/1',
+                'ready': False, 'dialog': True, 'turn': None}), \
+             mock.patch.object(g, 'is_gbf_page', return_value=True), \
+             mock.patch.object(g, 'cdp_call') as nav, \
+             mock.patch.object(g, 'log'):
+            reason = g.run_one_cycle()
+        self.assertIn('不是安全', reason)
+        nav.assert_not_called()
+
+    def test_supporter_ok_and_full_have_no_coordinate_fallback(self):
+        with mock.patch.object(g, 'click_sel', return_value=False) as click_sel, \
+             mock.patch.object(g, 'click_viewport') as click_vp, \
+             mock.patch.object(g, 'log'):
+            self.assertFalse(g.click_one_cycle_supporter_ok())
+        click_sel.assert_called_once_with(g.ONE_CYCLE_SUPPORTER_OK_SEL, jit=2)
+        click_vp.assert_not_called()
+
+        with mock.patch.object(g, 'battle_state', return_value={
+                'url': 'https://game.granbluefantasy.jp/#raid/1',
+                'ready': True, 'turn': '1'}), \
+             mock.patch.object(g, 'click_sel', return_value=False) as click_sel, \
+             mock.patch.object(g, 'click_viewport') as click_vp, \
+             mock.patch.object(g, 'log'):
+            self.assertFalse(g.click_one_cycle_full())
+        click_sel.assert_called_once_with(g.CFG['full_attack_sel'], jit=2)
+        click_vp.assert_not_called()
+
+    def test_retreat_confirm_js_requires_a_real_withdraw_popup(self):
+        self.assertIn('.pop-usual', g.RETREAT_CONFIRM_POINT_JS)
+        self.assertIn('撤退確認', g.RETREAT_CONFIRM_POINT_JS)
+        self.assertIn('pop-result-withdraw', g.RETREAT_CONFIRM_POINT_JS)
+        self.assertIn("querySelector('.btn-usual-ok')", g.RETREAT_CONFIRM_POINT_JS)
+        self.assertIn('querySelectorAll(__SEL__)', g.RAID_MENU_POINT_JS)
+        self.assertNotIn('__visible(pop)', g.RETREAT_MENU_POINT_JS)
+        self.assertNotIn('__visible(box)', g.RETREAT_CONFIRM_POINT_JS)
+
+    def _safe_page_patches(self, **over):
+        values = {
+            'cdp_call': mock.patch.object(g, 'cdp_call', return_value={}),
+            'page_url': mock.patch.object(g, 'page_url', return_value='about:blank'),
+            'is_gbf_page': mock.patch.object(g, 'is_gbf_page', return_value=True),
+            '_battle_state_raw': mock.patch.object(
+                g, '_battle_state_raw',
+                return_value={'url': 'https://game.granbluefantasy.jp/#quest/index/0/0/1',
+                              'ready': False, 'dialog': False, 'turn': None}),
+            'sleep_i': mock.patch.object(g, 'sleep_i', return_value=True),
+            'check_stop': mock.patch.object(g, 'check_stop'),
+            'log': mock.patch.object(g, 'log'),
+            'note': mock.patch.object(g, 'note'),
+            '_wait_one_cycle_turn2': mock.patch.object(
+                g, '_wait_one_cycle_turn2', return_value=True),
+            '_reload_one_cycle_turn2': mock.patch.object(
+                g, '_reload_one_cycle_turn2',
+                return_value={'turn': '2', 'ready': True,
+                              'url': 'https://game.granbluefantasy.jp/#raid/1'}),
+            '_open_one_cycle_result_once': mock.patch.object(
+                g, '_open_one_cycle_result_once', return_value=True),
+        }
+        values.update(over)
+        return values
+
+    def test_happy_path_clicks_only_after_each_screen_is_confirmed(self):
+        order = []
+
+        def nav(method, params=None, timeout=None):
+            if method == 'Page.navigate':
+                order.append('nav:' + params['url'])
+            return {}
+
+        def ok(*a):
+            order.append('OK')
+            return True
+
+        def full():
+            order.append('FULL')
+            return True
+
+        def turn2():
+            order.append('TURN2')
+            return True
+
+        def reload2(timeout=45.0):
+            order.append('RELOAD2')
+            return {'turn': '2', 'ready': True,
+                    'url': 'https://game.granbluefantasy.jp/#raid/1'}
+
+        def retreat():
+            order.append('撤退')
+            return True
+
+        def confirm(*a, **kw):
+            order.append('確認OK')
+            return True
+
+        p = self._safe_page_patches(
+            cdp_call=mock.patch.object(g, 'cdp_call', side_effect=nav),
+            _wait_one_cycle_supporter=mock.patch.object(
+                g, '_wait_one_cycle_supporter', return_value='サポーター\nOK'),
+            click_one_cycle_supporter_ok=mock.patch.object(
+                g, 'click_one_cycle_supporter_ok', side_effect=ok),
+            _wait_one_cycle_battle=mock.patch.object(
+                g, '_wait_one_cycle_battle', return_value={'turn': '1', 'ready': True}),
+            click_one_cycle_full=mock.patch.object(
+                g, 'click_one_cycle_full', side_effect=full),
+            _wait_one_cycle_turn2=mock.patch.object(
+                g, '_wait_one_cycle_turn2', side_effect=turn2),
+            _reload_one_cycle_turn2=mock.patch.object(
+                g, '_reload_one_cycle_turn2', side_effect=reload2),
+            _open_raid_menu_and_click_retreat=mock.patch.object(
+                g, '_open_raid_menu_and_click_retreat', side_effect=retreat),
+            _wait_retreat_confirm_or_left=mock.patch.object(
+                g, '_wait_retreat_confirm_or_left',
+                return_value=('confirm', {'x': 10, 'y': 20})),
+            _wait_left_battle=mock.patch.object(g, '_wait_left_battle', return_value=True),
+            click_viewport=mock.patch.object(g, 'click_viewport', side_effect=confirm),
+        )
+        started = []
+        started_mocks = {}
+        for name in ('cdp_call', 'page_url', 'is_gbf_page', '_battle_state_raw',
+                     'sleep_i', 'check_stop', 'log', 'note',
+                     '_wait_one_cycle_supporter', 'click_one_cycle_supporter_ok',
+                     '_wait_one_cycle_battle', 'click_one_cycle_full',
+                     '_wait_one_cycle_turn2', '_reload_one_cycle_turn2',
+                     '_open_raid_menu_and_click_retreat',
+                     '_wait_retreat_confirm_or_left', '_wait_left_battle',
+                     'click_viewport'):
+            started_mocks[name] = p[name].start()
+            started.append(p[name])
+        try:
+            reason = g.run_one_cycle()
+        finally:
+            for patcher in reversed(started):
+                patcher.stop()
+
+        self.assertEqual(order, ['nav:about:blank', 'nav:' + g.ONE_CYCLE_URL,
+                                 'OK', 'FULL', 'TURN2', 'RELOAD2', '撤退', '確認OK'])
+        started_mocks['click_viewport'].assert_called_once_with(
+            10, 20, jit=2, label='retreat confirm OK')
+        self.assertIn('單次流程完成', reason)
+
+    def test_no_clicks_when_supporter_screen_never_appears(self):
+        p = self._safe_page_patches(
+            _wait_one_cycle_supporter=mock.patch.object(
+                g, '_wait_one_cycle_supporter', return_value=None),
+            click_one_cycle_supporter_ok=mock.patch.object(
+                g, 'click_one_cycle_supporter_ok'),
+        )
+        started = []
+        started_mocks = {}
+        for name in ('cdp_call', 'page_url', 'is_gbf_page', '_battle_state_raw',
+                     'sleep_i', 'check_stop', 'log', 'note',
+                     '_wait_one_cycle_supporter', 'click_one_cycle_supporter_ok',
+                     '_wait_one_cycle_turn2', '_reload_one_cycle_turn2'):
+            started_mocks[name] = p[name].start()
+            started.append(p[name])
+        try:
+            reason = g.run_one_cycle()
+        finally:
+            for patcher in reversed(started):
+                patcher.stop()
+        started_mocks['click_one_cycle_supporter_ok'].assert_not_called()
+        self.assertIn('等不到サポーター畫面', reason)
+
+    def test_no_full_or_retreat_when_battle_screen_never_becomes_ready(self):
+        p = self._safe_page_patches(
+            _wait_one_cycle_supporter=mock.patch.object(
+                g, '_wait_one_cycle_supporter', return_value='サポーター'),
+            click_one_cycle_supporter_ok=mock.patch.object(
+                g, 'click_one_cycle_supporter_ok', return_value=True),
+            _wait_one_cycle_battle=mock.patch.object(
+                g, '_wait_one_cycle_battle', return_value=None),
+            click_one_cycle_full=mock.patch.object(g, 'click_one_cycle_full'),
+            _open_raid_menu_and_click_retreat=mock.patch.object(
+                g, '_open_raid_menu_and_click_retreat'),
+        )
+        started = []
+        started_mocks = {}
+        for name in ('cdp_call', 'page_url', 'is_gbf_page', '_battle_state_raw',
+                     'sleep_i', 'check_stop', 'log', 'note',
+                     '_wait_one_cycle_supporter', 'click_one_cycle_supporter_ok',
+                     '_wait_one_cycle_battle', 'click_one_cycle_full',
+                     '_wait_one_cycle_turn2', '_reload_one_cycle_turn2',
+                     '_open_raid_menu_and_click_retreat'):
+            started_mocks[name] = p[name].start()
+            started.append(p[name])
+        try:
+            reason = g.run_one_cycle()
+        finally:
+            for patcher in reversed(started):
+                patcher.stop()
+        started_mocks['click_one_cycle_full'].assert_not_called()
+        started_mocks['_open_raid_menu_and_click_retreat'].assert_not_called()
+        self.assertIn('等不到戰鬥畫面', reason)
+
+    def test_no_menu_or_retreat_when_full_button_is_missing(self):
+        p = self._safe_page_patches(
+            _wait_one_cycle_supporter=mock.patch.object(
+                g, '_wait_one_cycle_supporter', return_value='サポーター'),
+            click_one_cycle_supporter_ok=mock.patch.object(
+                g, 'click_one_cycle_supporter_ok', return_value=True),
+            _wait_one_cycle_battle=mock.patch.object(
+                g, '_wait_one_cycle_battle', return_value={'turn': '1', 'ready': True}),
+            click_one_cycle_full=mock.patch.object(
+                g, 'click_one_cycle_full', return_value=False),
+            _open_raid_menu_and_click_retreat=mock.patch.object(
+                g, '_open_raid_menu_and_click_retreat'),
+        )
+        started = []
+        started_mocks = {}
+        for name in ('cdp_call', 'page_url', 'is_gbf_page', '_battle_state_raw',
+                     'sleep_i', 'check_stop', 'log', 'note',
+                     '_wait_one_cycle_supporter', 'click_one_cycle_supporter_ok',
+                     '_wait_one_cycle_battle', 'click_one_cycle_full',
+                     '_wait_one_cycle_turn2', '_reload_one_cycle_turn2',
+                     '_open_raid_menu_and_click_retreat'):
+            started_mocks[name] = p[name].start()
+            started.append(p[name])
+        try:
+            reason = g.run_one_cycle()
+        finally:
+            for patcher in reversed(started):
+                patcher.stop()
+        started_mocks['_open_raid_menu_and_click_retreat'].assert_not_called()
+        self.assertIn('找不到 FULL 按鈕', reason)
+
+    def test_never_clicks_ok_when_retreat_confirmation_is_not_recognised(self):
+        p = self._safe_page_patches(
+            _wait_one_cycle_supporter=mock.patch.object(
+                g, '_wait_one_cycle_supporter', return_value='サポーター'),
+            click_one_cycle_supporter_ok=mock.patch.object(
+                g, 'click_one_cycle_supporter_ok', return_value=True),
+            _wait_one_cycle_battle=mock.patch.object(
+                g, '_wait_one_cycle_battle', return_value={'turn': '1', 'ready': True}),
+            click_one_cycle_full=mock.patch.object(
+                g, 'click_one_cycle_full', return_value=True),
+            _open_raid_menu_and_click_retreat=mock.patch.object(
+                g, '_open_raid_menu_and_click_retreat', return_value=True),
+            _wait_retreat_confirm_or_left=mock.patch.object(
+                g, '_wait_retreat_confirm_or_left', return_value=('timeout', None)),
+            click_viewport=mock.patch.object(g, 'click_viewport'),
+        )
+        started = []
+        started_mocks = {}
+        for name in ('cdp_call', 'page_url', 'is_gbf_page', '_battle_state_raw',
+                     'sleep_i', 'check_stop', 'log', 'note',
+                     '_wait_one_cycle_supporter', 'click_one_cycle_supporter_ok',
+                     '_wait_one_cycle_battle', 'click_one_cycle_full',
+                     '_wait_one_cycle_turn2', '_reload_one_cycle_turn2',
+                     '_open_raid_menu_and_click_retreat', '_wait_retreat_confirm_or_left',
+                     'click_viewport'):
+            started_mocks[name] = p[name].start()
+            started.append(p[name])
+        try:
+            reason = g.run_one_cycle()
+        finally:
+            for patcher in reversed(started):
+                patcher.stop()
+        started_mocks['click_viewport'].assert_not_called()
+        self.assertIn('撤退確認視窗', reason)
+
+    def test_wait_turn2_accepts_turn2_after_waiting_on_turn1(self):
+        states = [
+            {'url': 'https://game.granbluefantasy.jp/#raid/1', 'ready': True,
+             'turn': '1', 'dialog': False, 'result': False},
+            {'url': 'https://game.granbluefantasy.jp/#raid/1', 'ready': True,
+             'turn': '1', 'dialog': False, 'result': False},
+            {'url': 'https://game.granbluefantasy.jp/#raid/1', 'ready': True,
+             'turn': '2', 'dialog': False, 'result': False},
+        ]
+        with mock.patch.object(g, 'battle_state', side_effect=states), \
+             mock.patch.object(g, 'sleep_i', return_value=True), \
+             mock.patch.object(g, 'check_stop'), mock.patch.object(g, 'log'):
+            self.assertTrue(g._wait_one_cycle_turn2(timeout=5.0))
+
+    def test_wait_turn2_returns_false_if_battle_ends_before_turn2(self):
+        for state in (
+                {'url': 'https://game.granbluefantasy.jp/#result_multi/1',
+                 'turn': '1', 'result': True, 'dialog': False},
+                {'url': 'https://game.granbluefantasy.jp/#quest/index/0/0/1',
+                 'turn': '1', 'result': False, 'dialog': False}):
+            with mock.patch.object(g, 'battle_state', return_value=state), \
+                 mock.patch.object(g, 'sleep_i', return_value=True), \
+                 mock.patch.object(g, 'check_stop'), mock.patch.object(g, 'log'):
+                self.assertFalse(g._wait_one_cycle_turn2(timeout=1.0))
+
+    def test_reload_turn2_reloads_before_waiting_for_ready_turn2(self):
+        order = []
+
+        def ready(timeout, honor_safe_stop=True):
+            order.append(('ready', timeout, honor_safe_stop))
+            return {'url': 'https://game.granbluefantasy.jp/#raid/1',
+                    'turn': '2', 'ready': True}
+
+        with mock.patch.object(g, 'document_token', return_value=123), \
+             mock.patch.object(g, 'reload',
+                               side_effect=lambda tag='reload': order.append(('reload', tag)) or True), \
+             mock.patch.object(g, 'wait_new_document',
+                               side_effect=lambda before, timeout: order.append(('newdoc', before)) or True), \
+             mock.patch.object(g, 'wait_battle_ready', side_effect=ready), \
+             mock.patch.object(g, 'check_stop'), mock.patch.object(g, 'log'):
+            st = g._reload_one_cycle_turn2(12.0)
+        self.assertEqual(st['turn'], '2')
+        self.assertEqual(order[0][0], 'reload')
+        self.assertEqual(order[1], ('newdoc', 123))
+        self.assertEqual(order[2][0], 'ready')
+        self.assertIs(order[2][2], False)      # 安全停止要讓這一輪做完，不因停止旗標不補等
+
+    def test_result_link_opens_once_for_each_retry(self):
+        self.assertEqual(g.ONE_CYCLE_RESULT_URL,
+                         'https://game.granbluefantasy.jp/#result/empty/2093624658')
+        urls = iter(['https://game.granbluefantasy.jp/#raid/1',
+                     g.ONE_CYCLE_RESULT_URL, g.ONE_CYCLE_RESULT_URL])
+
+        def page_url():
+            return next(urls, g.ONE_CYCLE_RESULT_URL)
+
+        with mock.patch.object(g, 'cdp_call') as nav, \
+             mock.patch.object(g, 'note'), \
+             mock.patch.object(g, 'page_url', side_effect=page_url), \
+             mock.patch.object(g, 'document_token', return_value=7), \
+             mock.patch.object(g, 'reload') as reload_, \
+             mock.patch.object(g, 'sleep_i', return_value=True), \
+             mock.patch.object(g, 'check_stop'), \
+             mock.patch.object(g, 'battle_state',
+                               return_value={'url': g.ONE_CYCLE_RESULT_URL}), \
+             mock.patch.object(g, 'check_challenge'), \
+             mock.patch.object(g, 'read_text', return_value=''), \
+             mock.patch.object(g, 'log'):
+            self.assertTrue(g._open_one_cycle_result_once(timeout=2.0))
+        nav.assert_called_once_with('Page.navigate',
+                                    {'url': g.ONE_CYCLE_RESULT_URL}, timeout=30)
+        reload_.assert_not_called()
+
+    def test_loop_runs_until_safe_stop_after_completed_round(self):
+        rounds = {'n': 0}
+
+        def fake_round(target):
+            rounds['n'] += 1
+            return '單次流程完成：進場 → FULL AUTO → TURN 2 → 撤退'
+
+        with mock.patch.object(g, '_run_one_cycle_round', side_effect=fake_round) as run_round, \
+             mock.patch.object(g, '_open_one_cycle_result_once', return_value=True) as open_result, \
+             mock.patch.object(g, '_battle_state_raw', return_value={
+                 'url': 'https://game.granbluefantasy.jp/#quest/index/0/0/1',
+                 'ready': False, 'result': False, 'dialog': False, 'turn': None}), \
+             mock.patch.object(g, 'is_gbf_page', return_value=True), \
+             mock.patch.object(g, 'check_challenge'), \
+             mock.patch.object(g, 'check_stop'), \
+             mock.patch.object(g, 'stop_requested', side_effect=lambda: rounds['n'] >= 2), \
+             mock.patch.object(g, 'log'):
+            reason = g.run_one_cycle(loop=True)
+        self.assertEqual(run_round.call_count, 2)
+        self.assertEqual(open_result.call_count, 1)
+        self.assertEqual(rounds['n'], 2)
+        self.assertIn('單次流程完成', reason)
+
+    def test_loop_reopens_result_until_entry_is_triggered(self):
+        calls = {'rounds': 0, 'done': 0}
+
+        def fake_round(target):
+            calls['rounds'] += 1
+            if calls['rounds'] == 2:
+                return '單次流程中止：等不到戰鬥畫面'
+            calls['done'] += 1
+            return '單次流程完成：進場 → FULL AUTO → TURN 2 → 撤退'
+
+        with mock.patch.object(g, '_run_one_cycle_round', side_effect=fake_round) as run_round, \
+             mock.patch.object(g, '_open_one_cycle_result_once', return_value=True) as open_result, \
+             mock.patch.object(g, '_battle_state_raw', return_value={
+                 'url': 'https://game.granbluefantasy.jp/#quest/index/0/0/1',
+                 'ready': False, 'result': False, 'dialog': False, 'turn': None}), \
+             mock.patch.object(g, 'is_gbf_page', return_value=True), \
+             mock.patch.object(g, 'check_challenge'), \
+             mock.patch.object(g, 'check_stop'), \
+             mock.patch.object(g, 'stop_requested', side_effect=lambda: calls['done'] >= 2), \
+             mock.patch.object(g, 'log'):
+            reason = g.run_one_cycle(loop=True)
+        self.assertEqual(run_round.call_count, 3)
+        self.assertEqual(open_result.call_count, 2)
+        self.assertEqual(calls['done'], 2)
+        self.assertIn('單次流程完成', reason)
+
+    def test_loop_stops_on_first_aborted_round(self):
+        with mock.patch.object(g, '_run_one_cycle_round',
+                               return_value='單次流程中止：未到 TURN 2') as run_round, \
+             mock.patch.object(g, '_open_one_cycle_result_once') as open_result, \
+             mock.patch.object(g, '_battle_state_raw', return_value={
+                 'url': 'https://game.granbluefantasy.jp/#quest/index/0/0/1',
+                 'ready': False, 'result': False, 'dialog': False, 'turn': None}), \
+             mock.patch.object(g, 'is_gbf_page', return_value=True), \
+             mock.patch.object(g, 'check_challenge'), \
+             mock.patch.object(g, 'check_stop'), \
+             mock.patch.object(g, 'stop_requested', return_value=False), \
+             mock.patch.object(g, 'log'):
+            reason = g.run_one_cycle(loop=True)
+        run_round.assert_called_once_with(g.ONE_CYCLE_URL)
+        open_result.assert_not_called()
+        self.assertIn('中止', reason)
+
+    def test_one_cycle_session_option_is_boolean(self):
+        self.assertIs(g.session_options({'one_cycle': 1})['one_cycle'], True)
+        self.assertIs(g.session_options({})['one_cycle'], False)
+        self.assertIs(g.session_options({'one_cycle_loop': 1})['one_cycle_loop'], True)
+        self.assertIs(g.session_options({})['one_cycle_loop'], False)
+        custom = 'https://game.granbluefantasy.jp/#quest/supporter/123456/2'
+        self.assertEqual(g.session_options({'one_cycle_url': custom + '/'})['one_cycle_url'],
+                         custom)
+        self.assertIsNone(g.session_options({'one_cycle_url': 'https://evil.example/x'})
+                          ['one_cycle_url'])
 
 
 # ===================== 驗證頁偵測（多條件，不只看文字） =====================
@@ -826,7 +1501,8 @@ class InteractableTargetTests(unittest.TestCase):
     TEMPLATES = (
         ('FIND_JS', lambda: g._js(g.FIND_JS, want='OK')),
         ('POINT_JS', lambda: g._js(g.POINT_JS, sel='.btn-auto')),
-        ('CARDS_JS', lambda: g._js(g.CARDS_JS, raid='x', card_sel='div.btn-multi-raid')),
+        ('CARDS_JS', lambda: g._js(g.CARDS_JS, raid='x', card_sel='div.btn-multi-raid',
+                                   match_name=True)),
         ('CARD_POINT_JS', lambda: g._js(g.CARD_POINT_JS, card_sel='div.btn-multi-raid',
                                         gauge='.prt-raid-gauge', i=0)),
         ('UNCLAIMED_ITEM_JS', lambda: g._js(g.UNCLAIMED_ITEM_JS)),
@@ -855,7 +1531,7 @@ class InteractableTargetTests(unittest.TestCase):
 
     def test_card_scan_uses_style_check_only_not_hit_test(self):
         """候選卡片可能還在畫面外（要靠捲動才進得來），掃描階段不能做 hit-test。"""
-        js = g._js(g.CARDS_JS, raid='x', card_sel='div.btn-multi-raid')
+        js = g._js(g.CARDS_JS, raid='x', card_sel='div.btn-multi-raid', match_name=True)
         self.assertIn('__visible(c)', js)
         self.assertNotIn('__interactable(c)', js)
 
@@ -962,6 +1638,17 @@ class FreshUserTests(unittest.TestCase):
             self._session()
         self.assertIsNone(g.LIST_URL)
 
+    def test_one_cycle_session_skips_cleanup_and_normal_farming_loop(self):
+        with mock.patch.object(g, 'run_one_cycle',
+                               return_value='單次流程完成：進場 → FULL AUTO → 撤退') as one, \
+             mock.patch.object(g, 'clear_unclaimed') as cleanup, \
+             mock.patch.object(g, 'run') as normal_run:
+            reason = self._session(one_cycle=True, one_cycle_loop=True)
+        self.assertIn('單次流程完成', reason)
+        one.assert_called_once_with(url=None, loop=True)
+        cleanup.assert_not_called()
+        normal_run.assert_not_called()
+
     def test_needs_login_becomes_a_clear_end_reason(self):
         """停在登入畫面 -> 結束原因要說「需要手動登入」，不是「正常結束」。"""
         with mock.patch.object(g, 'read_text', return_value='トップページ'), \
@@ -988,6 +1675,7 @@ class FreshUserTests(unittest.TestCase):
                                 'time': '00:10:00', 'request': '', 'top': 0, 'bottom': 100}])
         logs = []
         with mock.patch.object(g, 'log', side_effect=lambda *a: logs.append(' '.join(map(str, a)))), \
+             mock.patch.object(g, 'ASSIST_PRESET', 4), \
              mock.patch.object(g, 'scroll_top'), \
              mock.patch.object(g, 'scroll_step', return_value=False), \
              mock.patch.object(g, '_scroll', return_value={'ok': True, 'after': 0, 'max': 0}), \
@@ -996,11 +1684,11 @@ class FreshUserTests(unittest.TestCase):
         joined = '\n'.join(logs)
         self.assertIn('沒有可打的候選', joined)
         self.assertIn('別のボス', joined)
-        self.assertIn(g.CFG['raid'], joined)
+        self.assertIn(g.CFG['raid_4'], joined)
         self.assertIn('Raid 名稱', joined)
 
     def test_card_scan_updates_the_cards_seen_stat(self):
-        g.TAB = FakeTab(cards=[{'i': 0, 'name': g.CFG['raid'], 'count': 1, 'hp': 95.0,
+        g.TAB = FakeTab(cards=[{'i': 0, 'name': g.CFG['raid_4'], 'count': 1, 'hp': 95.0,
                                 'time': '00:10:00', 'request': '', 'top': 0, 'bottom': 100}])
         with mock.patch.object(g, 'log'), mock.patch.object(g, 'scroll_top'), \
              mock.patch.object(g, 'scroll_step', return_value=False), \

@@ -44,6 +44,7 @@ PHASES = {
     'result': '結算',
     'unclaimed': '清理未確認バトル',
     'rest': '休息中',
+    'one_cycle': '單次／循環：FULL AUTO → TURN 2 → 撤退',
     'paused': '已暫停',
     'needs_login': '需要手動登入',
     'stopping': '停止中',

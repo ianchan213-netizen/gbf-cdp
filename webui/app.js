@@ -11,6 +11,7 @@
      常數
      ------------------------------------------------------------------ */
   const TOKEN_KEY = 'gbf_token';           // token 存在 sessionStorage
+  const START_OPTIONS_KEY = 'gbf_start_options_v1';  // 控制頁執行選項存在 localStorage
   const MAX_LOG_LINES = 5000;              // DOM 最多保留幾行日誌
   const FETCH_LOG_LIMIT = 1000;            // 首次載入要向後端要幾行
   const RECONNECT_MIN_MS = 1000;           // SSE 自管重連的最短間隔
@@ -26,7 +27,8 @@
     cleanup: '開場清理未確認バトル', list: '救援依頼一覧', refresh: '更新列表',
     pick: '挑選候選卡', party: '編成／サポーター', battle: '戰鬥中',
     wait_ready: '等戰鬥可出招', result: '結算', unclaimed: '清理未確認バトル',
-    rest: '休息中', paused: '已暫停', stopping: '停止中', stopped: '已停止',
+    rest: '休息中', one_cycle: '單次／循環：FULL AUTO → TURN 2 → 撤退', paused: '已暫停',
+    stopping: '停止中', stopped: '已停止',
     error: '異常結束'
   };
 
@@ -311,8 +313,15 @@
     const btnSafe = $('btn-stop-safe');
     const btnNow = $('btn-stop-now');
     const btnPause = $('btn-pause');
+    const presetSelect = $('opt-assist-preset');
+    const btnOneCycle = $('btn-one-cycle');
+    const btnOneCycleLoop = $('btn-one-cycle-loop');
+    const startBusy = app.pending.has('start') || app.pending.has('one-cycle');
 
-    if (btnStart) btnStart.disabled = !ready || running || app.pending.has('start');
+    if (btnStart) btnStart.disabled = !ready || running || startBusy;
+    if (btnOneCycle) btnOneCycle.disabled = !ready || running || startBusy;
+    if (btnOneCycleLoop) btnOneCycleLoop.disabled = !ready || running || startBusy;
+    if (presetSelect) presetSelect.disabled = !ready || running || app.pending.has('start');
     if (btnSafe) btnSafe.disabled = !ready || !running || stopping || app.pending.has('stop');
     if (btnNow) btnNow.disabled = !ready || !running || app.pending.has('stop-now');
     if (btnPause) {
@@ -341,6 +350,7 @@
     const done = isNum(stats.battles_done) ? stats.battles_done : null;
     const cap = isNum(stats.max_battles) ? stats.max_battles : 0;
     setText($('st-battles'), done === null ? NO_DATA : (done + ' ／ ' + (cap === 0 ? '不限' : cap)));
+    setText($('st-preset'), presetText(state.options));
 
     setText($('st-turn'), stats.turn ? String(stats.turn) : NO_DATA);
     setText($('st-candidate'), candidateText(stats.candidate));
@@ -422,6 +432,7 @@
     if (!o || typeof o !== 'object') return NO_DATA;
     const cap = isNum(o.max_battles) ? o.max_battles : '?';
     return [
+      '救援設定=' + (o.assist_preset === undefined || o.assist_preset === null ? '?' : o.assist_preset),
       'dry=' + yn(o.dry),
       'max_battles=' + cap + (Number(o.max_battles) === 0 ? '（不限）' : ''),
       'no_cleanup=' + yn(o.no_cleanup),
@@ -431,6 +442,15 @@
       'keep_chrome=' + yn(o.keep_chrome),
       'notify=' + yn(o.notify)
     ].join('　');
+  }
+
+  function presetText(o) {
+    if (!o || typeof o !== 'object' || o.assist_preset === undefined || o.assist_preset === null) {
+      return NO_DATA;
+    }
+    const n = Number(o.assist_preset);
+    if (![1, 2, 3, 4].includes(n)) return NO_DATA;
+    return n === 1 ? '救援設定 1（第一張直接進）' : '救援設定 ' + n + '（Raid 名稱／HP／人數）';
   }
 
   function renderTrail(state) {
@@ -701,12 +721,87 @@
   /* ------------------------------------------------------------------
      控制頁：動作
      ------------------------------------------------------------------ */
+  function startOptionFields() {
+    const form = $('start-form');
+    const fields = form ? Array.from(form.querySelectorAll('input[id], select[id], textarea[id]')) : [];
+    const targetUrl = $('one-cycle-url');
+    if (targetUrl) fields.push(targetUrl);
+    return fields;
+  }
+
+  function saveStartOptions() {
+    const data = {};
+    for (const f of startOptionFields()) {
+      data[f.id] = f.type === 'checkbox' ? !!f.checked : String(f.value);
+    }
+    if (!Object.keys(data).length) return;
+    try {
+      localStorage.setItem(START_OPTIONS_KEY, JSON.stringify(data));
+    } catch (e) { /* 無痕或 localStorage 被停用時，照常使用預設值 */ }
+  }
+
+  function restoreStartOptions() {
+    let data = null;
+    try {
+      data = JSON.parse(localStorage.getItem(START_OPTIONS_KEY) || 'null');
+    } catch (e) { /* 壞掉的資料就沿用 HTML 預設值 */ }
+    if (!data || typeof data !== 'object') return;
+    for (const f of startOptionFields()) {
+      if (!Object.prototype.hasOwnProperty.call(data, f.id)) continue;
+      const value = data[f.id];
+      if (f.type === 'checkbox') {
+        if (typeof value === 'boolean') f.checked = value;
+      } else if (f.tagName === 'SELECT') {
+        if (Array.from(f.options).some((opt) => opt.value === String(value))) {
+          f.value = String(value);
+        }
+      } else if (typeof value === 'string' || typeof value === 'number') {
+        f.value = String(value);
+      }
+    }
+  }
+
+  function wireStartOptionPersistence() {
+    restoreStartOptions();
+    const form = $('start-form');
+    for (const node of [form, $('one-cycle-url')]) {
+      if (!node) continue;
+      node.addEventListener('change', saveStartOptions);
+      node.addEventListener('input', saveStartOptions);
+    }
+  }
+
+  function readOneCycleUrl() {
+    const input = $('one-cycle-url');
+    if (!input) return { error: '找不到「目標網址」欄位。' };
+    const raw = input.value.trim();
+    let parsed;
+    try {
+      parsed = new URL(raw);
+    } catch (e) {
+      return { error: '「目標網址」格式不正確。' };
+    }
+    if (parsed.protocol !== 'https:' || parsed.hostname !== 'game.granbluefantasy.jp'
+        || (parsed.pathname !== '/' && parsed.pathname !== '') || parsed.search
+        || parsed.username || parsed.password || parsed.port) {
+      return { error: '「目標網址」只接受 https://game.granbluefantasy.jp/#quest/supporter/<關卡ID>/<難度>。' };
+    }
+    const match = /^#quest\/supporter\/(\d+)\/(\d+)\/?$/.exec(parsed.hash);
+    if (!match) {
+      return { error: '「目標網址」路徑必須是 #quest/supporter/<關卡ID>/<難度>（數字）。' };
+    }
+    return {
+      value: 'https://game.granbluefantasy.jp/#quest/supporter/' + match[1] + '/' + match[2]
+    };
+  }
+
   function readStartForm() {
     const maxBattlesRaw = $('opt-max-battles').value.trim();
     const maxBattles = maxBattlesRaw === '' ? 0 : Number(maxBattlesRaw);
     const portRaw = $('opt-port').value.trim();
     const port = portRaw === '' ? null : Number(portRaw);
     const listUrlRaw = $('opt-list-url').value.trim();
+    const assistPreset = Number($('opt-assist-preset').value);
 
     if (!Number.isInteger(maxBattles) || maxBattles < 0) {
       return { error: '「最多場數」必須是 0 或正整數（0 = 不限）。' };
@@ -717,8 +812,12 @@
     if (listUrlRaw && !/^https?:\/\//i.test(listUrlRaw)) {
       return { error: '「列表 URL」必須是 http(s):// 開頭的網址，或留空。' };
     }
+    if (![1, 2, 3, 4].includes(assistPreset)) {
+      return { error: '「救援設定」只能是 1、2、3 或 4。' };
+    }
     return {
       values: {
+        assist_preset: assistPreset,
         dry: $('opt-dry').checked,
         max_battles: maxBattles,
         no_cleanup: $('opt-no-cleanup').checked,
@@ -760,6 +859,7 @@
     if (btnStart) btnStart.addEventListener('click', () => {
       const form = readStartForm();
       if (form.error) { setMsg('control-msg', form.error, 'err'); return; }
+      saveStartOptions();        // 也記住程式設定（不一定會觸發 change 事件）的欄位值
       withPending('start', async () => {
         setMsg('control-msg', '已送出開始指令，等待後端回應…', '');
         const res = await api('/api/start', { method: 'POST', body: form.values });
@@ -767,6 +867,43 @@
         await refreshState();
       });
     });
+
+    function submitOneCycle(loop) {
+      if (app.pending.has('one-cycle') || app.pending.has('start')) return;
+      const target = readOneCycleUrl();
+      if (target.error) {
+        setMsg('one-cycle-msg', target.error, 'err');
+        return;
+      }
+      const urlInput = $('one-cycle-url');
+      if (urlInput) urlInput.value = target.value;
+      saveStartOptions();
+      app.pending.add('one-cycle');
+      renderButtons(app.state);
+      setMsg('one-cycle-msg',
+        loop ? '已送出循環流程指令，等待後端…' : '已送出單次流程指令，等待後端…', '');
+      (async () => {
+        try {
+          await api('/api/one_cycle', {
+            method: 'POST', body: { loop: !!loop, url: target.value }
+          });
+          setMsg('one-cycle-msg',
+            (loop ? '已開始循環：每輪 FULL AUTO 到 TURN 2 再撤退，按停止可結束。'
+                  : '已開始：進場 → FULL AUTO 到 TURN 2 → 撤退。')
+            + '進度與結果請看階段和日誌。', 'ok');
+          await refreshState();
+        } catch (err) {
+          setMsg('one-cycle-msg', errText(err), 'err');
+        } finally {
+          app.pending.delete('one-cycle');
+          renderButtons(app.state);
+        }
+      })();
+    }
+    const btnOneCycle = $('btn-one-cycle');
+    if (btnOneCycle) btnOneCycle.addEventListener('click', () => submitOneCycle(false));
+    const btnOneCycleLoop = $('btn-one-cycle-loop');
+    if (btnOneCycleLoop) btnOneCycleLoop.addEventListener('click', () => submitOneCycle(true));
 
     if (btnSafe) btnSafe.addEventListener('click', () => {
       withPending('stop', async () => {
@@ -1557,6 +1694,7 @@
   async function bootstrap() {
     renderGate();
     setupTabs();
+    wireStartOptionPersistence();
     wireControl();
     wireLog();
     wireConfig();

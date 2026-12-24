@@ -1,19 +1,19 @@
-/* GBF 控制台 —— 深色系、零外部資源、RWD。
-   所有圖示都是 CSS 或 inline SVG；沒有任何外部字型／圖片。 */
+/* GBF 控制台 —— 深色玻璃系、零外部資源、RWD。
+   背景圖是專案內的 /static/bg.png；所有圖示都是 CSS 或 inline SVG。 */
 
 :root {
   color-scheme: dark;
 
-  --bg: #14161a;
-  --bg-soft: #191c22;
-  --card: #1c1f26;
-  --card-2: #22262f;
-  --line: #2c313c;
-  --line-soft: #262b34;
+  --bg: #0d1118;
+  --bg-soft: rgba(17, 21, 29, 0.82);
+  --card: rgba(13, 17, 25, 0.70);
+  --card-2: rgba(27, 32, 43, 0.86);
+  --line: rgba(122, 134, 158, 0.42);
+  --line-soft: rgba(112, 124, 146, 0.26);
 
-  --fg: #e6e9ef;
-  --fg-dim: #c3cad6;
-  --muted: #8f99a9;
+  --fg: #f2f5fa;
+  --fg-dim: #d7deea;
+  --muted: #afb9c9;
 
   --accent: #4a9eff;
   --accent-dim: #2f6fb8;
@@ -35,7 +35,15 @@
 html, body { margin: 0; padding: 0; }
 
 body {
-  background: var(--bg);
+  background-color: var(--bg);
+  background-image:
+    linear-gradient(180deg, rgba(5, 8, 14, 0.18) 0%, rgba(5, 8, 14, 0.30) 50%, rgba(5, 8, 14, 0.48) 100%),
+    radial-gradient(ellipse at 50% 30%, rgba(5, 8, 14, 0.22) 0%, rgba(5, 8, 14, 0) 66%),
+    url("/static/bg.png");
+  background-size: cover, cover, cover;
+  background-position: center top, center top, 60% center;
+  background-repeat: no-repeat;
+  background-attachment: fixed;
   color: var(--fg);
   font-family: var(--sans);
   font-size: 15px;
@@ -63,9 +71,11 @@ code {
   align-items: center;
   gap: 10px 16px;
   padding: 8px 16px;
-  background: rgba(20, 22, 26, 0.96);
+  background: rgba(8, 11, 17, 0.86);
   border-bottom: 1px solid var(--line);
-  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(14px) brightness(0.72) saturate(0.9);
+  backdrop-filter: blur(14px) brightness(0.72) saturate(0.9);
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.24);
 }
 
 .tb-left { display: flex; align-items: center; gap: 9px; }
@@ -111,7 +121,7 @@ code {
 
 /* ---------- 版面 ---------- */
 main {
-  max-width: 1180px;
+  max-width: 1080px;
   margin: 0 auto;
   padding: 14px 16px 48px;
 }
@@ -144,20 +154,22 @@ main {
 .tab {
   flex: 0 0 auto;
   appearance: none;
-  background: var(--card);
-  color: var(--fg-dim);
+  background: rgba(13, 17, 25, 0.84);
+  color: var(--fg);
   border: 1px solid var(--line);
   border-radius: 999px;
   padding: 6px 18px;
   font: inherit;
   font-size: 14px;
   cursor: pointer;
+  -webkit-backdrop-filter: blur(10px) brightness(0.72);
+  backdrop-filter: blur(10px) brightness(0.72);
 }
 .tab:hover { border-color: #3a4150; color: var(--fg); }
 .tab[aria-selected="true"] {
-  background: rgba(74, 158, 255, 0.14);
-  border-color: var(--accent-dim);
-  color: #cfe4ff;
+  background: rgba(28, 66, 104, 0.88);
+  border-color: rgba(88, 164, 255, 0.8);
+  color: #e5f3ff;
 }
 
 /* ---------- 卡片 ---------- */
@@ -167,6 +179,9 @@ main {
   border-radius: var(--radius);
   padding: 14px 16px 16px;
   margin: 0 0 14px;
+  -webkit-backdrop-filter: blur(12px) brightness(0.66) saturate(0.92);
+  backdrop-filter: blur(12px) brightness(0.66) saturate(0.92);
+  box-shadow: 0 12px 34px rgba(0, 0, 0, 0.26);
 }
 .card > h2 {
   margin: 0 0 12px;
@@ -230,7 +245,7 @@ input[type="text"], input[type="number"], input[type="search"], select, textarea
   font: inherit;
   font-size: 14px;
   color: var(--fg);
-  background: #10131a;
+  background: rgba(7, 10, 16, 0.88);
   border: 1px solid var(--line);
   border-radius: var(--radius-s);
   padding: 7px 10px;

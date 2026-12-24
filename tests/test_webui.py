@@ -307,7 +307,10 @@ class SseTests(BaseCase):
             conn.close()
 
     def test_log_lines_are_pushed_live(self):
-        conn, resp = self._open_stream('/api/events?t=%s' % TOKEN)
+        # 只訂閱「連上之後」的新日誌；不指定 since 會先重送整個 ring buffer
+        # （前面的 LogTests 已把它填滿 2000 筆），現場測試很容易讀不完而偶爾 timeout。
+        since = gbf_runtime.RT.snapshot()['log']['seq']
+        conn, resp = self._open_stream('/api/events?t=%s&since=%d' % (TOKEN, since))
         try:
             resp.read(400)                        # 先把第一個 state 吃掉
             gbf_runtime.RT.emit('SSE 即時訊息')
@@ -377,19 +380,36 @@ class ConfigTests(BaseCase):
 
     def test_patch_values_applies_and_persists(self):
         status, data = self.server.json('POST', '/api/config',
-                                        {'values': {'raid': '測試ＨＬ',
+                                        {'values': {'raid_2': '測試ＨＬ',
                                                     'battle_turn_wait': 45.0,
                                                     'text_every': 4}})
         self.assertEqual(status, 200)
-        self.assertEqual(gbf_cdp.CFG['raid'], '測試ＨＬ')
+        self.assertEqual(gbf_cdp.CFG['raid_2'], '測試ＨＬ')
         self.assertEqual(gbf_cdp.CFG['battle_turn_wait'], 45.0)
         self.assertTrue(os.path.exists(self.path))
         with open(self.path, 'r', encoding='utf-8') as f:
             saved = json.load(f)
         # 只有與預設不同的欄位會被寫進檔案（text_every 的預設就是 4，所以不存）
-        self.assertEqual(saved['values']['raid'], '測試ＨＬ')
+        self.assertEqual(saved['values']['raid_2'], '測試ＨＬ')
         self.assertEqual(saved['values']['battle_turn_wait'], 45.0)
         self.assertNotIn('text_every', saved['values'])
+
+    def test_each_rescue_preset_raid_name_is_editable_independently(self):
+        self.assertEqual(gbf_cdp.CFG['raid_2'], '邂逅、黒銀の翼HL')
+        self.assertEqual(gbf_cdp.CFG['raid_3'], '禁望：ナロフィルミダス')
+        self.assertEqual(gbf_cdp.CFG['raid_4'], 'シエテＨＬ')
+        status, data = self.server.json(
+            'POST', '/api/config',
+            {'values': {'raid_2': 'A', 'raid_3': 'B', 'raid_4': 'C'}})
+        self.assertEqual(status, 200)
+        self.assertEqual(gbf_cdp.CFG['raid_2'], 'A')
+        self.assertEqual(gbf_cdp.CFG['raid_3'], 'B')
+        self.assertEqual(gbf_cdp.CFG['raid_4'], 'C')
+        with open(self.path, 'r', encoding='utf-8') as f:
+            saved = json.load(f)
+        self.assertEqual(saved['values']['raid_2'], 'A')
+        self.assertEqual(saved['values']['raid_3'], 'B')
+        self.assertEqual(saved['values']['raid_4'], 'C')
 
     def test_composite_values_keep_python_shape(self):
         self.server.json('POST', '/api/config',
@@ -416,23 +436,23 @@ class ConfigTests(BaseCase):
 
     def test_config_rev_increases(self):
         _status, before = self.server.json('GET', '/api/config')
-        self.server.json('POST', '/api/config', {'values': {'raid': 'A'}})
+        self.server.json('POST', '/api/config', {'values': {'raid_2': 'A'}})
         _status, after = self.server.json('GET', '/api/config')
         self.assertGreater(after['rev'], before['rev'])
         self.assertEqual(after['rev'], gbf_runtime.RT.config_rev)
 
     def test_reset_restores_defaults(self):
-        self.server.json('POST', '/api/config', {'values': {'raid': 'X'}})
+        self.server.json('POST', '/api/config', {'values': {'raid_2': 'X'}})
         status, data = self.server.json('POST', '/api/config/reset', {'all': True})
         self.assertEqual(status, 200)
-        self.assertEqual(gbf_cdp.CFG['raid'], gbf_config.DEFAULTS['raid'])
-        self.assertEqual(data['values']['raid'], gbf_config.DEFAULTS['raid'])
+        self.assertEqual(gbf_cdp.CFG['raid_2'], gbf_config.DEFAULTS['raid_2'])
+        self.assertEqual(data['values']['raid_2'], gbf_config.DEFAULTS['raid_2'])
 
     def test_reset_single_key(self):
         self.server.json('POST', '/api/config',
-                         {'values': {'raid': 'X', 'text_every': 9}})
-        self.server.json('POST', '/api/config/reset', {'keys': ['raid']})
-        self.assertEqual(gbf_cdp.CFG['raid'], gbf_config.DEFAULTS['raid'])
+                         {'values': {'raid_2': 'X', 'text_every': 9}})
+        self.server.json('POST', '/api/config/reset', {'keys': ['raid_2']})
+        self.assertEqual(gbf_cdp.CFG['raid_2'], gbf_config.DEFAULTS['raid_2'])
         self.assertEqual(gbf_cdp.CFG['text_every'], 9)
 
     def test_corrupt_config_file_falls_back_to_defaults(self):
@@ -444,10 +464,10 @@ class ConfigTests(BaseCase):
 
     def test_partial_file_only_overrides_listed_keys(self):
         with open(self.path, 'w', encoding='utf-8') as f:
-            json.dump({'version': 1, 'values': {'raid': '只有這個'}}, f)
+            json.dump({'version': 1, 'values': {'raid_2': '只有這個'}}, f)
         values, warnings = gbf_config.load(self.path)
         self.assertEqual(warnings, [])
-        self.assertEqual(values, {'raid': '只有這個'})
+        self.assertEqual(values, {'raid_2': '只有這個'})
 
 
 # ===================== 執行控制 =====================
@@ -462,6 +482,9 @@ class SessionControlTests(BaseCase):
             gbf_runtime.RT.set_phase('list')
             while not gbf_runtime.RT.stop_requested:
                 time.sleep(0.02)
+            # 模擬真的收尾需要一點時間，避免連續兩個 /api/stop 之間執行緒已死亡
+            # 而讓測試偶爾看到 409（stop_mode 停留在前一個值）。
+            time.sleep(0.2)
             return '使用者安全停止'
 
         patcher = mock.patch.object(gbf_cdp, 'run_session', fake_run_session)
@@ -487,15 +510,34 @@ class SessionControlTests(BaseCase):
 
     def test_options_are_normalised(self):
         self.server.json('POST', '/api/start',
-                         {'max_battles': '-3', 'port': '51234', 'dry': 1})
+                         {'max_battles': '-3', 'port': '51234', 'dry': 1,
+                          'assist_preset': 4})
         deadline = time.time() + 5
         while time.time() < deadline and not self.calls:
             time.sleep(0.02)
         opts = self.calls[0]
         self.assertEqual(opts['max_battles'], 0)      # 負數 -> 0 = 不限
         self.assertEqual(opts['port'], 51234)
+        self.assertEqual(opts['assist_preset'], 4)
         self.assertTrue(opts['dry'])
         self.assertFalse(opts['keep_chrome'])
+        self.server.json('POST', '/api/stop', {'mode': 'now'})
+        gbf_webui.SESSIONS.wait(5)
+
+    def test_assist_preset_defaults_and_rejects_unknown_values(self):
+        self.server.json('POST', '/api/start', {})
+        deadline = time.time() + 5
+        while time.time() < deadline and not self.calls:
+            time.sleep(0.02)
+        self.assertEqual(self.calls[0]['assist_preset'], 1)
+        self.server.json('POST', '/api/stop', {'mode': 'now'})
+        gbf_webui.SESSIONS.wait(5)
+
+        self.server.json('POST', '/api/start', {'assist_preset': 99})
+        deadline = time.time() + 5
+        while time.time() < deadline and len(self.calls) < 2:
+            time.sleep(0.02)
+        self.assertEqual(self.calls[1]['assist_preset'], 1)
         self.server.json('POST', '/api/stop', {'mode': 'now'})
         gbf_webui.SESSIONS.wait(5)
 
@@ -514,6 +556,74 @@ class SessionControlTests(BaseCase):
         status, data = self.server.json('POST', '/api/stop', {'mode': 'safe'})
         self.assertEqual(status, 409)
         self.assertIn('沒有在執行', data['error'])
+
+    def test_one_cycle_endpoint_is_exclusive_and_uses_fixed_safe_options(self):
+        status, data = self.server.json('POST', '/api/one_cycle', {'loop': True})
+        self.assertEqual(status, 200)
+        self.assertTrue(data['ok'])
+        self.assertIs(data['loop'], True)
+        deadline = time.time() + 5
+        while time.time() < deadline and not self.calls:
+            time.sleep(0.02)
+        opts = self.calls[0]
+        self.assertIs(opts['one_cycle'], True)
+        self.assertIs(opts['one_cycle_loop'], True)
+        self.assertIs(opts['no_cleanup'], True)
+        self.assertIs(opts['dry'], False)
+
+        status, data = self.server.json('POST', '/api/one_cycle', {})
+        self.assertEqual(status, 409)
+        self.assertIn('執行中', data['error'])
+        status, _data = self.server.json('POST', '/api/start', {})
+        self.assertEqual(status, 409, '單次流程進行中，一般「開始」也要被擋下')
+        self.server.json('POST', '/api/stop', {'mode': 'now'})
+        gbf_webui.SESSIONS.wait(5)
+
+        self.assertTrue(all('one_cycle' in options and 'one_cycle_loop' in options
+                            for options in self.calls))
+
+        status, _data = self.server.json('POST', '/api/start', {})
+        self.assertEqual(status, 200)
+        deadline = time.time() + 5
+        while time.time() < deadline and len(self.calls) < 2:
+            time.sleep(0.02)
+        status, _data = self.server.json('POST', '/api/one_cycle', {})
+        self.assertEqual(status, 409, '一般刷本進行中，單次流程也要被擋下')
+        self.server.json('POST', '/api/stop', {'mode': 'now'})
+        gbf_webui.SESSIONS.wait(5)
+
+        # body 不帶 loop（預設）就要是單次，不能沿用上一個請求的 true。
+        status, data = self.server.json('POST', '/api/one_cycle', {})
+        self.assertEqual(status, 200)
+        self.assertIs(data['loop'], False)
+        deadline = time.time() + 5
+        while time.time() < deadline and len(self.calls) < 3:
+            time.sleep(0.02)
+        self.assertIs(self.calls[2]['one_cycle_loop'], False)
+        self.server.json('POST', '/api/stop', {'mode': 'now'})
+        gbf_webui.SESSIONS.wait(5)
+
+    def test_one_cycle_endpoint_validates_and_forwards_target_url(self):
+        custom = 'https://game.granbluefantasy.jp/#quest/supporter/123456/2'
+        status, data = self.server.json(
+            'POST', '/api/one_cycle', {'url': custom + '/', 'loop': True})
+        self.assertEqual(status, 200)
+        self.assertEqual(data['url'], custom)
+        deadline = time.time() + 5
+        while time.time() < deadline and not self.calls:
+            time.sleep(0.02)
+        self.assertEqual(self.calls[0]['one_cycle_url'], custom)
+        self.assertIs(self.calls[0]['one_cycle_loop'], True)
+        self.server.json('POST', '/api/stop', {'mode': 'now'})
+        gbf_webui.SESSIONS.wait(5)
+
+        for bad in ('https://evil.example/#quest/supporter/1/2',
+                    'http://game.granbluefantasy.jp/#quest/supporter/1/2',
+                    'https://game.granbluefantasy.jp/#quest/index/0/0/1'):
+            status, data = self.server.json('POST', '/api/one_cycle', {'url': bad})
+            self.assertEqual(status, 400, repr(bad))
+            self.assertIn('目標網址', data['error'])
+        self.assertEqual(len(self.calls), 1, '不合法的網址不應啟動 session')
 
     def test_pause_and_resume(self):
         self.server.json('POST', '/api/start', {})
@@ -565,6 +675,37 @@ class ChromeTests(BaseCase):
 
 # ===================== 前端檔案 =====================
 class FrontendAssetTests(BaseCase):
+    def test_local_background_image_is_served_and_used_by_css(self):
+        with open(os.path.join(gbf_webui.WEB_DIR, 'style.css'), 'r', encoding='utf-8') as f:
+            css = f.read()
+        self.assertIn('url("/static/bg.png")', css)
+        self.assertNotIn('http://', css.replace('http://www.w3.org', ''))
+        status, raw, headers = self.server.request('GET', '/static/bg.png', token=None)
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get('Content-Type'), 'image/png')
+        self.assertTrue(raw.startswith(b'\x89PNG\r\n\x1a\n'))
+        self.assertGreater(len(raw), 10000)
+
+    def test_start_form_has_the_assist_preset_selector(self):
+        status, raw, _h = self.server.request('GET', '/', token=None)
+        self.assertEqual(status, 200)
+        index = raw.decode('utf-8')
+        for needle in ('id="opt-assist-preset"', 'value="1" selected',
+                       'value="2"', 'value="3"', 'value="4"', 'id="st-preset"',
+                       'id="start-options-hint"', 'id="btn-one-cycle"',
+                       'id="btn-one-cycle-loop"', 'id="one-cycle-msg"',
+                       'id="one-cycle-url"', '/#quest/supporter/104061/3', 'TURN 2'):
+            self.assertIn(needle, index)
+        status, raw, _headers = self.server.request('GET', '/static/app.js', token=None)
+        self.assertEqual(status, 200)
+        app = raw.decode('utf-8')
+        for needle in ('assist_preset: assistPreset', 'opt-assist-preset', 'st-preset',
+                       'START_OPTIONS_KEY', 'restoreStartOptions', 'saveStartOptions',
+                       '/api/one_cycle', 'btn-one-cycle', 'btn-one-cycle-loop',
+                       'one-cycle-msg', 'submitOneCycle', 'readOneCycleUrl',
+                       'one-cycle-url'):
+            self.assertIn(needle, app)
+
     def test_index_and_assets_are_served(self):
         status, raw, _h = self.server.request('GET', '/', token=None)
         self.assertEqual(status, 200)

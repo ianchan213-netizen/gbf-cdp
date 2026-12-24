@@ -57,6 +57,14 @@ PAGE = """<!doctype html>
 
 <!-- 招式 cut-in：實測 GBF 是 div.prt-cutin > div.txt-cutin-party，而且是出現時才插進 DOM -->
 <div id="cutin-host"></div>
+
+<!-- 救援設定分頁：選中的分頁有 on class，點另一頁會切換 -->
+<div id="assist-presets" style="position:absolute;left:800px;top:500px;">
+  <button type="button" class="btn-search-switch slot1 on" style="width:100px;height:38px;">設定1</button>
+  <button type="button" class="btn-search-switch slot2" style="width:100px;height:38px;">設定2</button>
+  <button type="button" class="btn-search-switch slot3" style="width:100px;height:38px;">設定3</button>
+  <button type="button" class="btn-search-switch slot4" style="width:100px;height:38px;">設定4</button>
+</div>
 <script>
   window.__events = [];
   for (const t of ['mousemove', 'mousedown', 'mouseup', 'click']) {
@@ -83,6 +91,14 @@ PAGE = """<!doctype html>
     d.className = 'g-recaptcha';
     document.body.appendChild(d);
   };
+  for (const b of document.querySelectorAll('.btn-search-switch')) {
+    b.addEventListener('click', function () {
+      document.querySelectorAll('.btn-search-switch').forEach(function (x) {
+        x.classList.remove('on');
+      });
+      b.classList.add('on');
+    });
+  }
   window.__ready = true;
 
   window.__showCutin = function (name) {
@@ -294,6 +310,24 @@ def main():
               str(cards))
         check('畫面外的卡片仍然掃得到（掃描階段不能做 hit-test）',
               bool(cards) and cards[0].get('top', 0) > 800, str(cards[:1]))
+
+        # ---- 救援設定分頁：狀態辨識 + 實際點擊切換 ----
+        one = g.preset_state('.btn-search-switch.slot1')
+        two = g.preset_state('.btn-search-switch.slot2')
+        check('救援設定 1 的選中狀態讀得到', one.get('active') is True and one.get('supported') is True,
+              str(one))
+        check('救援設定 2 尚未選中，且分頁狀態可辨識', two.get('active') is False
+              and two.get('supported') is True, str(two))
+        switched = g.ensure_assist_preset(2)
+        check('ensure_assist_preset(2) 會點擊並等到救援設定 2 選中',
+              switched == 'switched', str(switched))
+        check('救援設定 2 現在是 active', g.preset_state('.btn-search-switch.slot2').get('active') is True)
+        check('已在救援設定 2 時不重複點擊', g.ensure_assist_preset(2) == 'active')
+        switched4 = g.ensure_assist_preset(4)
+        check('ensure_assist_preset(4) 會點擊並等到救援設定 4 選中',
+              switched4 == 'switched', str(switched4))
+        check('救援設定 4 現在是 active',
+              g.preset_state('.btn-search-switch.slot4').get('active') is True)
     finally:
         if session is not None:
             try:

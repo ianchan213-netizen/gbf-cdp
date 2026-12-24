@@ -85,8 +85,9 @@ token 可用兩種方式帶：
 
   // ---- 執行選項（本次啟動帶的參數，唯讀）----
   "options": {
-    "dry": false, "max_battles": 0, "no_cleanup": false,
-    "skip_cutin": true, "port": null, "keep_chrome": false, "notify": false
+    "assist_preset": 1, "dry": false, "max_battles": 0, "no_cleanup": false,
+    "skip_cutin": true, "port": null, "keep_chrome": false, "notify": false,
+    "one_cycle": false, "one_cycle_loop": false, "one_cycle_url": null
   },
 
   // ---- 數字統計 ----
@@ -266,16 +267,17 @@ data: {"now":1735031234.56}
   "path": "C:\\\\...\\\\config.json",
   "exists": true,
   "rev": 3,
-  "values": { "raid": "シエテＨＬ", "max3_rest": [175.0, 200.0], … },
+  "values": { "raid_2": "邂逅、黒銀の翼HL", "raid_3": "禁望：ナロフィルミダス",
+              "raid_4": "シエテＨＬ", "max3_rest": [175.0, 200.0], … },
   "defaults": { … },
   "schema": [
     {
-      "key": "raid",
+      "key": "raid_2",
       "group": "目標",
-      "label": "Raid 名稱",
-      "help": "列表卡片名稱要包含這個字串（設定4 的列表）",
+      "label": "救援設定 2 Raid 名稱",
+      "help": "救援設定 2 要打的卡片名稱（包含這個文字即可）；救援設定 1 不看名稱。",
       "type": "str",              // str|int|float|bool|str_list|point|rect|range|pairs_int
-      "default": "シエテＨＬ",
+      "default": "邂逅、黒銀の翼HL",
       "min": null, "max": null,   // int/float 用
       "step": null,               // int/float 用
       "unit": null,               // 顯示用（例如 "秒"、"%"）
@@ -305,7 +307,8 @@ data: {"now":1735031234.56}
 
 ```jsonc
 // 請求
-{"values": {"raid": "シエテＨＬ", "hp_thresholds": [[2, 50], [4, 70], [99, 90]], …}}
+{"values": {"raid_2": "邂逅、黒銀の翼HL", "raid_3": "禁望：ナロフィルミダス",
+            "raid_4": "シエテＨＬ", "hp_thresholds": [[2, 50], [4, 70], [99, 90]], …}}
 // 回應
 {"ok": true, "rev": 4, "applied": "live", "warnings": ["battle_turn_wait 調低可能會誤判逾時"]}
 ```
@@ -316,7 +319,7 @@ data: {"now":1735031234.56}
 
 ### `POST /api/config/reset`
 
-`{"keys": ["raid"]}` 或 `{"all": true}` → 還原預設值。
+`{"keys": ["raid_2"]}` 或 `{"all": true}` → 還原預設值。
 
 ---
 
@@ -326,6 +329,7 @@ data: {"now":1735031234.56}
 
 ```jsonc
 {
+  "assist_preset": 1,    // 救援設定 1／2／3／4；1 = 不看名稱、HP、人數，直接進更新後第一張
   "dry": false,          // 只讀畫面、不送輸入
   "max_battles": 0,      // 0 = 不限
   "no_cleanup": false,   // 開場不清未確認バトル
@@ -346,6 +350,31 @@ data: {"now":1735031234.56}
 
 後端行為：把這些參數交給背景執行緒執行 `gbf_cdp.run_session(...)`；
 執行緒結束後狀態留在 `stopped`／`error`，並保留最後的 `reason`。
+`assist_preset` 只接受整數 1、2、3、4（其他值會正規化回 1）。設定 1 是完整快速路徑；
+設定 2、3、4 沿用原本的 Raid 名稱、HP／人數門檻與掃描流程。
+
+### `POST /api/one_cycle`
+
+一鍵執行單次或循環流程：開目標網址（預設 `#quest/supporter/104061/3`）→ 確認サポーター OK →
+FULL AUTO 到 TURN ≥ 2 → 右上 menu → 撤退 → 確認已離開戰鬥。body 可省略或傳 `loop`：
+
+```json
+{
+  "loop": false,   // false（預設）= 只做一輪；true = 每輪完成後自動重跑，直到停止或中止
+  "url": null      // null／省略 = 預設網址；或填 https://game.granbluefantasy.jp/#quest/supporter/<關卡ID>/<難度>
+}
+```
+
+回應：`{"ok": true, "loop": false, "url": "https://game.granbluefantasy.jp/#quest/supporter/104061/3", "started_at": 1735031000.0}`。
+已在執行中 → `409` + `{"ok": false, "error": "已經在執行中"}`。
+網址不是允許的 GBF https 官網 supporter 格式 → `400`，不會啟動 session。
+
+這個端點固定使用 `one_cycle=true`、`no_cleanup=true`、`dry=false`，並把 `loop` 原樣
+記到 `one_cycle_loop`、把驗證後（去尾斜線、只留指定 fragment）的網址記到 `one_cycle_url`；
+不沿用一般 `/api/start` 的控制頁選項，與正常刷本共用同一個執行鎖。循環模式在每輪撤退
+完成後重開下一輪；`stop` 的 `safe` 會做完目前這一輪才停，`now` 會立刻中止。サポーター OK
+的 selector 會用網址裡的 quest id／type id 推導；任何一步畫面不確定就中止整個流程並回報
+原因，不會盲目按 OK。詳細流程見 README「單次／循環流程」。
 
 ### `POST /api/stop`
 

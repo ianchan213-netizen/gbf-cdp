@@ -516,6 +516,32 @@ class Handler(BaseHTTPRequestHandler):
                 % ('dry-run' if body.get('dry') else '正式執行'))
         self._json({'ok': True, 'started_at': time.time()})
 
+    def api_one_cycle(self):
+        """一鍵單次／循環流程：開指定網址 → OK → FULL AUTO 到 TURN 2 → menu → 撤退。
+
+        這是獨立的安全測試流程，不沿用控制頁那些持久化勾選（例如 dry run）；
+        固定 no_cleanup，避免順便清未確認バトル或做其他輸入。
+        """
+        body = self._body()
+        loop = body.get('loop', False) is True
+        raw_url = body.get('url')
+        if raw_url in (None, ''):
+            target_url = gbf_cdp.ONE_CYCLE_URL
+        else:
+            target_url = gbf_cdp.normalize_one_cycle_url(raw_url)
+            if not target_url:
+                self._error(400, '目標網址格式不允許；只接受 '
+                                 'https://game.granbluefantasy.jp/#quest/supporter/<關卡ID>/<難度>')
+                return
+        ok, error = SESSIONS.start({'one_cycle': True, 'one_cycle_loop': loop,
+                                    'one_cycle_url': target_url, 'no_cleanup': True})
+        if not ok:
+            self._error(409, error)
+            return
+        RT.emit('控制台：收到%s指令（進場 → FULL AUTO 到 TURN 2 → 撤退）'
+                % ('循環流程' if loop else '單次流程'))
+        self._json({'ok': True, 'loop': loop, 'url': target_url, 'started_at': time.time()})
+
     def api_stop(self):
         body = self._body()
         mode = str(body.get('mode') or 'safe').lower()
@@ -556,6 +582,7 @@ _ROUTES = {
     ('POST', '/api/config'): Handler.api_config_set,
     ('POST', '/api/config/reset'): Handler.api_config_reset,
     ('POST', '/api/start'): Handler.api_start,
+    ('POST', '/api/one_cycle'): Handler.api_one_cycle,
     ('POST', '/api/stop'): Handler.api_stop,
     ('POST', '/api/pause'): Handler.api_pause,
     ('GET', '/api/chrome/targets'): Handler.api_chrome_targets,

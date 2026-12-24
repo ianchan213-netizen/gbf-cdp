@@ -75,9 +75,49 @@
     </div>
 
     <div class="card">
+      <h2>單次／循環流程（進場 → FULL AUTO 到 TURN 2 → 撤退）</h2>
+      <div class="field">
+        <label for="one-cycle-url">目標網址</label>
+        <input type="text" id="one-cycle-url" spellcheck="false" autocomplete="off"
+               value="https://game.granbluefantasy.jp/#quest/supporter/104061/3">
+        <p class="help">
+          可改成其他 <code>https://game.granbluefantasy.jp/#quest/supporter/&lt;關卡ID&gt;/&lt;難度&gt;</code>
+          網址（只接受這個格式）；改完會和其他控制頁選項一起記住。
+        </p>
+      </div>
+      <div class="actions">
+        <button class="btn warn" type="button" id="btn-one-cycle">執行一輪</button>
+        <button class="btn warn" type="button" id="btn-one-cycle-loop">循環執行</button>
+      </div>
+      <p class="help">
+        開啟上面的目標網址：
+        確認サポーター畫面後按 OK → 等 FULL 可用 → 按 FULL AUTO → 等回合到 TURN 2 →
+        刷新頁面停 FULL AUTO → 右上角 menu → 撤退 → 確認。
+        <b>執行一輪</b>只做一次，撤退確認後結束；<b>循環執行</b>每輪撤退後會一直開結果連結
+        並嘗試進場，直到真的再次進 boss，才跑下一輪。
+        「安全停止」會做完目前這一輪再停，「立即停止」立刻中止。
+        任一畫面不確定就停止，目前正在戰鬥中時不會執行；固定用正式模式，不受下面「執行選項」影響。
+      </p>
+      <div class="msg" id="one-cycle-msg" role="status"></div>
+    </div>
+
+    <div class="card">
       <h2>執行選項（送出 <code>POST /api/start</code>）</h2>
       <form id="start-form" autocomplete="off">
         <div class="fields">
+          <div class="field">
+            <label for="opt-assist-preset">救援設定</label>
+            <select id="opt-assist-preset">
+              <option value="1" selected>救援設定 1（更新後第一張卡直接進）</option>
+              <option value="2">救援設定 2（沿用 Raid 名稱／HP／人數規則）</option>
+              <option value="3">救援設定 3（沿用 Raid 名稱／HP／人數規則）</option>
+              <option value="4">救援設定 4（沿用 Raid 名稱／HP／人數規則）</option>
+            </select>
+            <p class="help">
+              執行中不能切換。設定 1 不看名稱、HP、人數，名單更新後第一張卡就直接進；
+              設定 2／3／4 各自使用「設定」頁對應的 Raid 名稱與 HP 門檻。戰鬥一律用目前隊伍 FULL AUTO。
+            </p>
+          </div>
           <div class="field">
             <label class="check" for="opt-dry"><input type="checkbox" id="opt-dry"> <span>模擬執行（dry run）</span></label>
             <p class="help">只讀畫面、不送任何輸入，用來校準與檢查。</p>
@@ -117,6 +157,9 @@
             </p>
           </div>
         </div>
+        <p class="help" id="start-options-hint">
+          「執行選項」會自動記住上次的內容，重新整理或下次開啟會還原；只存在這個瀏覽器。
+        </p>
       </form>
     </div>
 
@@ -126,6 +169,10 @@
         <div class="stat">
           <span class="stat-k">階段</span>
           <span class="stat-v"><span class="light light-idle" id="st-light"></span><span id="st-phase">閒置</span> <span class="muted" id="st-phase-elapsed"></span></span>
+        </div>
+        <div class="stat">
+          <span class="stat-k">救援設定</span>
+          <span class="stat-v" id="st-preset">—</span>
         </div>
         <div class="stat">
           <span class="stat-k">執行狀態</span>
@@ -276,9 +323,12 @@
         <li><b>第一次使用（重要）</b>：本專案不含任何人的登入狀態（<code>chrome-profile/</code> 不納入 git），
           所以第一次按「開始」會停下來並顯示<b>「需要手動登入」</b> —— 請在那個自動開啟的 Chrome 視窗
           登入一次，之後這個 profile 會記住。登入後<b>手動開一次「救援依頼一覧」</b>，再按「開始」。</li>
-        <li><b>「Raid 名稱」要對得上</b>：預設是 <code>シエテＨＬ</code>。你打的不是這隻的話，列表上
-          一張候選都找不到（日誌會連續印「沒有可打的候選」並列出它實際看到的名稱）——
-          請到「設定 → 目標 → Raid 名稱」改成你要的字串。</li>
+        <li><b>救援設定 1／2／3／4</b>：在「執行選項」選好再按開始，執行中不能切換。設定 1 更新後
+          第一張卡直接進，不看名稱／HP／人數；設定 2／3／4 才需要各自的「Raid 名稱」與 HP／人數門檻。</li>
+        <li><b>救援設定 2／3／4 的 Raid 名稱各自獨立</b>：預設 2 是 <code>邂逅、黒銀の翼HL</code>、
+          3 是 <code>禁望：ナロフィルミダス</code>、4 是 <code>シエテＨＬ</code>。名稱不符時會找不到候選
+          （日誌會印「沒有可打的候選」並列出實際看到的名稱）——請到「設定 → 目標」改對應的
+          「救援設定 N Raid 名稱」。</li>
         <li><b>不要最小化 Chrome</b>：最小化會讓 rAF 停止、畫面不更新；放到後面、放到另一邊、甚至放到螢幕外都沒有問題。</li>
         <li><b>驗證頁會自動安全停止</b>：偵測到 CAPTCHA／驗證頁時會立刻停止所有輸入，並留下完整案發現場（截圖、JSON、最近動作），請手動處理後再重新開始。</li>
         <li><b>debug port 等於完全控制</b>：只要那個 Chrome 開著 debug port，本機的任何程式都能完全控制它。不用就把它關掉（預設會在結束時收掉「本次啟動的」那一個）。</li>

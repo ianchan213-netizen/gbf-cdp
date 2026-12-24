@@ -17,7 +17,9 @@ FORMAT_VERSION = 1
 
 # ===================== 預設值（與舊版 CFG 逐項相同）=====================
 DEFAULTS = {
-    'raid': 'シエテＨＬ',
+    'raid_2': '邂逅、黒銀の翼HL',
+    'raid_3': '禁望：ナロフィルミダス',
+    'raid_4': 'シエテＨＬ',
     'url_marker': 'granbluefantasy',
     'title_markers': ('グランブルー', 'Granblue Fantasy', 'Granblue'),
     'fallback_list_url': 'https://game.granbluefantasy.jp/#quest/assist',
@@ -25,7 +27,6 @@ DEFAULTS = {
     'card_sel': 'div.btn-multi-raid',
     'gauge_sel': '.prt-raid-gauge',
     'refresh_sel': '.btn-search-refresh',
-    'preset_sel': '.btn-search-switch.slot4',
     'list_scroll_max': 8,
     'list_scroll_ratio': 0.85,
     'hp_thresholds': ((2, 50), (4, 70), (99, 90)),
@@ -83,7 +84,9 @@ DEFAULTS = {
 # advanced=True 的收進 UI 的「進階／校準」折疊區（平常不需要動）。
 _S = [
     # ---- 目標 ----
-    ('raid', '目標', 'Raid 名稱', '列表卡片名稱要包含這個字串（配合「設定4」的列表）。', 'str', {}),
+    ('raid_2', '目標', '救援設定 2 Raid 名稱', '救援設定 2 要打的卡片名稱（包含這個文字即可）；救援設定 1 不看名稱。', 'str', {}),
+    ('raid_3', '目標', '救援設定 3 Raid 名稱', '救援設定 3 要打的卡片名稱（包含這個文字即可）；救援設定 1 不看名稱。', 'str', {}),
+    ('raid_4', '目標', '救援設定 4 Raid 名稱', '救援設定 4 要打的卡片名稱（包含這個文字即可）；救援設定 1 不看名稱。', 'str', {}),
     ('url_marker', '目標', '網址特徵', 'GBF 分頁的網址必須包含這個字串。', 'str', {'advanced': True}),
     ('title_markers', '目標', '標題特徵', '標題包含其中任一個字串才算 GBF 分頁（CAPTCHA 頁標題會變成英文，藉此分辨）。', 'str_list', {'advanced': True}),
     ('fallback_list_url', '目標', '後備列表網址',
@@ -91,13 +94,12 @@ _S = [
      '全新下載、第一次使用的人就是靠這一項才不會原地空轉。', 'str', {}),
 
     # ---- 救援一覧 ----
-    ('hp_thresholds', '救援一覧', 'HP 門檻', '每列是「人數上限 → 最低 HP%」：人數 ≤ 第一欄時，HP 要高於第二欄才會被選。', 'pairs_int', {}),
-    ('list_scroll_max', '救援一覧', '最多捲動次數', '找不到候選時，列表最多往下捲幾次。', 'int', {'min': 0, 'max': 50}),
+    ('hp_thresholds', '救援一覧', 'HP 門檻', '救援設定 2、3、4 用：每列是「人數上限 → 最低 HP%」，人數 ≤ 第一欄時 HP 要高於第二欄才會被選。', 'pairs_int', {}),
+    ('list_scroll_max', '救援一覧', '最多捲動次數', '救援設定 2、3、4 找不到候選時，列表最多往下捲幾次。', 'int', {'min': 0, 'max': 50}),
     ('list_scroll_ratio', '救援一覧', '每次捲動比例', '一次捲動幾頁（0.85 = 85% 的可視高度）。', 'float', {'min': 0.1, 'max': 1.0, 'step': 0.05, 'advanced': True}),
     ('card_sel', '救援一覧', '卡片 selector', '救援卡片的 CSS selector（遊戲改版時要重新校準）。', 'str', {'advanced': True}),
     ('gauge_sel', '救援一覧', 'HP 條 selector', '卡片裡 HP 條的 selector，讀 style 的 width 百分比。', 'str', {'advanced': True}),
     ('refresh_sel', '救援一覧', '更新按鈕 selector', '列表「更新」按鈕的 selector。', 'str', {'advanced': True}),
-    ('preset_sel', '救援一覧', '設定4 selector', '切到「設定4」篩選的按鈕（預設是シエテＨＬ的列表）。', 'str', {'advanced': True}),
 
     # ---- 戰鬥畫面 ----
     ('full_attack_sel', '戰鬥畫面', 'FULL 按鈕 selector', '戰鬥畫面的 FULL（自動攻擊）按鈕；找不到才用下面的座標。', 'str', {}),

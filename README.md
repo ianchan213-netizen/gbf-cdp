@@ -100,13 +100,17 @@ python gbf_webui.py
 
 | 頁面 | 內容 |
 |---|---|
-| 控制 | 開始／安全停止／立即停止／暫停、執行選項、即時狀態（階段、場數、回合、候選卡、輪詢次數、innerText 次數、長動畫跳過、休息倒數、最近動作／錯誤、Chrome 連線）、停止現場、最近 20 筆動作 |
+| 控制 | 開始／安全停止／立即停止／暫停、單次／循環流程「執行一輪／循環執行」、救援設定 1／2／3／4、執行選項、即時狀態（階段、救援設定、場數、回合、候選卡、輪詢次數、innerText 次數、長動畫跳過、休息倒數、最近動作／錯誤、Chrome 連線）、停止現場、最近 20 筆動作 |
 | 日誌 | SSE 即時日誌（搜尋、級別過濾、自動捲動、下載 log、搜尋整份 log 檔、插入標記） |
-| 設定 | 46 個設定欄位（依分組、校準用的座標收在「進階」折疊區）、儲存／還原預設／匯出／匯入 JSON |
+| 設定 | 47 個設定欄位（依分組、校準用的座標收在「進階」折疊區）、儲存／還原預設／匯出／匯入 JSON |
 | 說明 | 注意事項與快捷提示 |
 
 ![控制台日誌頁](webui/shots/log.png)
 ![控制台設定頁](webui/shots/config.png)
+
+控制台背景使用本地圖檔 `webui/bg.png`：全頁固定背景上疊一層暗色漸層，卡片改用半透明
+深色玻璃底＋背板模糊（`backdrop-filter`），並提高內文與輔助文字的對比，讓圖在卡片外
+與卡片背後隱約可見，但不會擋字。圖片只經 `/static/bg.png` 由本機提供，沒有外部資源。
 
 **「安全停止」與「立即停止」的差別**：
 
@@ -116,6 +120,68 @@ python gbf_webui.py
 | 立即停止 | 立刻中斷目前的等待（包含 175～200 秒的「最大3つ」休息），不再送出任何輸入，但仍走完整 shutdown |
 
 「暫停」＝下一輪迴圈起不再送出新的輸入，連線與 Chrome 都保留，按「繼續」就恢復。
+
+### 救援設定 1／2／3／4
+
+在控制頁的「執行選項 → 救援設定」選 1、2、3 或 4，再按開始（執行中不能切換；
+命令列版可用 `--assist-preset 1|2|3|4`）。
+
+| 救援設定 | 選卡規則 |
+|---|---|
+| **1** | **更新完成後，第一張卡直接進**：不看 Raid 名稱、HP、人數，不排序、不逐頁掃描。快速輪詢只在名單更新後才接受新卡，避免點到更新前的舊卡。 |
+| **2／3／4** | 沿用原本規則：各自使用自己的 Raid 名稱（設定頁可獨立修改）；`count ≤2 → HP ≥50`、`3–4 → HP ≥70`、`5 → HP ≥90`、`6/6` 跳過；`1/6` 且 `HP ≥90` 優先；掃到底再決定。 |
+
+四種救援設定的戰鬥流程都一樣：目前隊伍進場 → サポーター OK → FULL AUTO。
+更新按鈕、回列表、清未確認、休息與長動畫跳過也都沒有改。設定 1 只是把原本
+更新後的固定等待與掃描換成輕量快速路徑；遊戲自己的刷新冷卻與網路時間仍然存在。
+
+控制頁「執行選項」的所有欄位（救援設定、各勾選項、最多場數、debug port、列表 URL）
+與單次／循環流程的「目標網址」會自動記在瀏覽器的 `localStorage`，重新整理或下次開啟
+控制台會還原；按「開始」或單次／循環按鈕時也會再存一次。這個記憶只屬於同一個瀏覽器
+與同一個控制台網址（含 port）；換 port、換瀏覽器或清除站點資料就不會沿用。
+
+### 單次／循環流程（一鍵：進場 → FULL AUTO 到 TURN 2 → 撤退）
+
+控制頁「單次／循環流程」卡片有 **「執行一輪」** 與 **「循環執行」** 兩個按鈕，上方
+「目標網址」預設帶入 `https://game.granbluefantasy.jp/#quest/supporter/104061/3`，可自行
+改成其他 `https://game.granbluefantasy.jp/#quest/supporter/<關卡ID>/<難度>`（兩個 ID 都要是數字；
+不接受其他 host／http／query）。改好會和其他控制頁選項一起記住。每一輪做：
+
+1. 先清空目前分頁，再重新開啟目標網址（避免舊頁面殘留）
+2. 確認目標網址且畫面有「サポーター」才按目標關卡的 OK
+   （由網址推導 `.btn-usual-ok[data-quest-id="<關卡ID>"][data-type-id="<難度>"]`，不用通用 OK／座標猜）
+3. 戰鬥 URL 且 `.btn-auto` 可用 → 再確認一次 ready／TURN 才按 FULL AUTO，不用座標備援
+4. 保持 FULL AUTO，等到戰鬥畫面的 TURN ≥ 2 才繼續；提前結算、超時或出現非預期彈窗就
+   停止，不會開選單撤退
+5. 看到 TURN 2 後 **`Page.reload` 停掉 FULL AUTO**，等回到可操作的 TURN ≥ 2 戰鬥畫面；
+   reload 後若 menu 第一次點擊沒打開，會等它可點時重試（最多 30 秒）
+6. 點右上角 menu → 點可見的 `.btn-withdrow` → 實測 quest 的撤退確認是
+   `.pop-usual.pop-result-withdraw`（文字「撤退確認」「撤退した場合、…」），才按一次
+   彈窗內的 `.btn-usual-ok`；其他彈窗一律不按
+7. 實測確認撤退後 URL 仍是 `#raid/...`，但戰鬥 DOM 會切成
+   `.prt-command-end.retire`（有 `.btn-result`）；看到這個就當撤退完成，不用等 URL 變走
+8. 循環模式：先直接打開一次 `https://game.granbluefantasy.jp/#result/empty/2093624658`，
+   再用目標網址嘗試進場；如果等不到サポーター、找不到 OK 或等不到 FULL 可用的戰鬥畫面
+   （即進場尚未觸發），就再開一次結果連結重試，**一直重複到真的再次進 boss 為止**。
+   次數不固定，按「安全停止／立即停止」可中止重試。
+
+「執行一輪」只做一次，撤退確認後停在撤退完成畫面；「循環執行」每輪撤退後會照上面的
+方式重試進場，成功進到戰鬥才跑下一輪。
+循環中按 **「安全停止」** 會等目前這一輪走到 TURN 2、撤退完才停；按 **「立即停止」**
+則立刻中止等待。任何一輪出現不確定的畫面就停止整個循環，不會盲目進下一輪。
+
+安全限制：
+
+- 與「開始」共用同一個執行鎖，跑本中按不到；開始前用 strict probe 檢查，頁面是
+  戰鬥／結算、有彈窗、不是 GBF 分頁或 probe 讀取失敗都會拒絕，避免把正在打的戰鬥
+  導航掉，也不把「讀不到」當成「不在戰鬥」
+- 畫面上任何一步不確定就停手：等不到サポーター、找不到目標關卡的 OK、等不到 FULL、
+  等不到 TURN 2、找不到可點的撤退、等不到真正的撤退確認彈窗或出現其他彈窗，都不會盲目補點，
+  也不會用座標 fallback 或通用 OK 去猜；menu 被動畫遮罩（`active-mask`）擋住時只會在
+  按鈕再次可點時重試
+- 不執行開場清未確認、不進入正常刷本迴圈，也不沿用控制頁的 `dry run` 等選項
+- 「立即停止」會立刻中止等待；「安全停止」會讓這個短流程做完目前這一輪，避免停在戰鬥中
+- 這個按鈕會實際進場並撤退（可能消耗 AP、放棄該場獎勵），由使用者自己按
 
 ### 安全性
 
@@ -154,9 +220,10 @@ python gbf_webui.py --verbose          :: 印出每個 HTTP 請求
 （預設 `https://game.granbluefantasy.jp/#quest/assist`）—— 所以全新的人也不會卡在
 「不是列表頁 → 沒有列表 URL → 永遠回不去」的空轉。
 
-⚠️ **「Raid 名稱」要對得上**：預設是 `シエテＨＬ`。你打的不是這隻，列表上就一張候選都
-找不到 —— 日誌會連續印「沒有可打的候選」並列出它**實際看到的名字**，
-到「設定 → 目標 → Raid 名稱」改掉即可。
+⚠️ **救援設定 2／3／4 各自的「Raid 名稱」要對得上**：預設 2 是 `邂逅、黒銀の翼HL`、
+3 是 `禁望：ナロフィルミダス`、4 是 `シエテＨＬ`。名字對不上時列表上就找不到候選 ——
+日誌會連續印「沒有可打的候選」並列出它**實際看到的名字**，到「設定 → 目標」改對應的
+「救援設定 N Raid 名稱」即可。救援設定 1 完全不看名稱，不需要改這一項。
 
 ## ⚠️ 兩個一定要知道的實測限制
 
@@ -201,7 +268,7 @@ CDP 版：
 | viewport（CSS px） | 646×972 |
 | 工具列高度 | ≈115 px |
 | 更新按鈕 | `.btn-search-refresh` (502, 297) |
-| 設定4 | `.btn-search-switch.slot4` (475, 378) |
+| 救援設定分頁 | `.btn-search-switch.slot1`～`.slot4`（控制台可選 1～4） |
 | 卡片 | `div.btn-multi-raid`，高 121、間距 129 |
 | HP% | `.prt-raid-gauge-inner` 的 `style="width: NN%"` |
 | 人數 | `.prt-flees-in` 文字（例：「3/6」） |
@@ -209,6 +276,13 @@ CDP 版：
 | **回合數** | `#js-turn-num-count > div` 的 class `num-infoN`（TURN1→`num-info1`） |
 | FULL 按鈕 | `.btn-auto` (124, 415)；實測 (101,380) 會點擊到上面的 `prt-info-mask` |
 | 標準 OK／閉じる | `.btn-usual-ok` / `.btn-usual-close` |
+| 單次流程 サポーター OK | `.btn-usual-ok[data-quest-id="104061"][data-type-id="3"]`（2026-12-24 live DOM；按鈕本身沒有文字） |
+| 戰鬥 menu | `.btn-raid-menu.menu`（頁面有重疊同 class 節點，逐一找可點的那個） |
+| menu 撤退 | `.pop-raid-menu .btn-withdrow.btn-red-m`（2026-12-24 live DOM） |
+| 撤退確認 | `.pop-usual.pop-result-withdraw`（文字是「撤退確認」「撤退した場合、…」）＋ `.btn-usual-ok` |
+| 撤退完成 | URL 仍是 `#raid/...`，但已切到 `.prt-command-end.retire` ＋ `.btn-result` |
+| 重置用結果連結 | `https://game.granbluefantasy.jp/#result/empty/2093624658`（循環每輪先開一次；進場未觸發就再開重試） |
+| FULL AUTO 遮罩 | 行動動畫時 `active-mask` 會蓋住 menu；此時 `elementFromPoint` 不是 menu，必須等可點再重試 |
 | 圖像按鈕（沒有文字） | `[data-buton-name="救援依頼一覧へ"]`（遊戲自己的拼法，`buton`） |
 | full-auto 出招 | 實測約 **15 秒**（不是 5 秒） |
 | 回合自然轉 | 實測 **45–50 秒** |
@@ -422,7 +496,7 @@ div.btn-multi-raid              ← 卡片本體
 |---|---|---|
 | 沒有書籤「本」、啟動時也不在列表頁 → `LIST_URL` 是 `None` | **無限空轉**：每 4 秒重複「不是列表 → 沒有列表 URL，無法返回」，永遠不會前進；而且 UI 根本沒有地方可以補 | 依序找：`--list-url`／列表 URL 欄位 → 書籤「本」→ 啟動那頁 → **後備列表網址**（預設 `#quest/assist`）；UI 的啟動選項也多了「列表 URL」欄位 |
 | 全新 profile 沒有登入狀態，停在登入畫面 | 程式有停手，但 UI 的結束原因只寫「正常結束」，看不出是在等人 | 結束原因＝「**需要手動登入一次**…」、階段＝`needs_login`（`NeedsLogin` 例外，不會被當成錯誤重試 8 次） |
-| 別人打的不是 `シエテＨＬ` → 一張候選都找不到 | 一直刷新，沒有明顯原因 | 每一輪印出「設定的 Raid 名稱＝…」與「**實際看到的名稱：…**」，連續 3／10／30 輪再加一句叫你去改設定；`view` 那行也帶上名稱了 |
+| 打的不是該救援設定設定的 Raid 名稱 → 一張候選都找不到 | 一直刷新，沒有明顯原因 | 每一輪印出「設定的 Raid 名稱（救援設定 N）＝…」與「**實際看到的名稱：…**」，連續 3／10／30 輪再加一句叫你去改對應設定；`view` 那行也帶上名稱了 |
 
 另外 `python gbf_webui.py` 直接跑而沒裝 numpy／Pillow 時，本來會是一段 traceback，
 現在是一句中文說明＋`pip install` 指令。
@@ -471,11 +545,10 @@ full-auto 的自動召喚／技能有時動畫很長。偵測到 cut-in 就會 `
 - **備援**：等超過 `CFG['anim_skip_after']`（60 秒）還沒轉回合，也會 reload 一次
 - **上限**：一場最多 reload `CFG['anim_skip_max']`（3）次，避免無限迴圈
 
-## 流程（與舊版一致）
+## 流程
 
-1. 「救援依頼一覧」點擊更新
-2. HP 門檻選擇卡片：`count ≤2 → HP ≥50`；`3–4 → HP ≥70`；`5 → HP ≥90`；`6/6` 跳過；
-   `1/6` 且 `HP ≥90` 優先；掃到底再決定
+1. 在「救援依頼一覧」切到所選的救援設定 1／2／3／4，點擊更新
+2. 救援設定 1：更新後第一張卡直接選；救援設定 2／3／4：依 Raid 名稱與 HP／人數門檻選卡
 3. 點擊卡片 → サポーター畫面 OK → 進入戰鬥
 4. 等 `.btn-auto` 出現 → `Page.reload` 清入場動畫 → 點擊 FULL
 5. 等回合由 N 變 N+1（讀 DOM）或者出現結算 → 返回列表
@@ -491,42 +564,59 @@ full-auto 的自動召喚／技能有時動畫很長。偵測到 cut-in 就會 `
 | `gbf_runtime.py` | 執行期狀態匯流排：日誌 ring buffer／訂閱、階段與統計、可中斷的等待、log 輪替 |
 | `gbf_config.py` | 設定的唯一真相來源：預設值、schema（UI 設定頁靠它渲染）、驗證、`config.json` 讀寫 |
 | `gbf_webui.py` | 控制台伺服器（`http.server` + SSE + token 驗證），**零新增 pip 套件** |
-| `webui/` | 控制台前端（`index.html`／`app.js`／`style.css`）與 API 契約 `API.md` |
+| `webui/` | 控制台前端（`index.html`／`app.js`／`style.css`／`bg.png`）與 API 契約 `API.md` |
 | `ref_turn1.png` | TURN 標籤模板（後備用；主流程已改用 DOM 讀回合） |
 | `chrome-profile/` | 獨立 Chrome profile（登入狀態；不納入 git） |
 | `GBF自動刷本CDP.bat` | 入口（命令列版） |
 | `GBF控制台.bat` | 入口（控制台版，會自動開瀏覽器） |
 | `config.json` | 你改過的設定（不納入 git） |
-| `tests/test_cdp.py` | 75 個離線測試（假 WebSocket server，不需要 Chrome 和遊戲；含 10 個「全新使用者」） |
-| `tests/test_webui.py` | 45 個控制台離線測試（真的起一個 localhost 伺服器來打） |
+| `tests/test_cdp.py` | 109 個離線測試（假 WebSocket server，不需要 Chrome 和遊戲；含 10 個「全新使用者」） |
+| `tests/test_webui.py` | 51 個控制台離線測試（真的起一個 localhost 伺服器來打） |
 | `tests/live_selftest.py` | 真實 Chrome 整合測試（headless／`--headed` 離屏） |
 | `tests/live_probe.py` | 真實 Chrome 驗證 `PROBE_JS` 的語法與行為（本機沒有 node，只能這樣驗） |
 | `tests/live_webui.py` | 真實 Chrome 驗證控制台（headless、走真的 REST／SSE／前端渲染） |
+| `tests/live_one_cycle.py` | 真實 Chrome + 假 GBF 頁面跑完整「進場→FULL→撤退」點擊流程 |
 
 ## 測試
 
 ```bat
-python -m unittest discover -s tests -v    :: 離線，120 項（75 + 45）
+python -m unittest discover -s tests -v    :: 離線，160 項（109 + 51）
 python tests/live_selftest.py              :: 真 Chrome，headless（26 項）
 python tests/live_selftest.py --headed     :: 真 Chrome，真窗（放到螢幕外）
-python tests/live_probe.py                 :: 真 Chrome，驗 PROBE_JS 與 R1 誘餌（31 項）
-python tests/live_webui.py                 :: 真 Chrome，驗控制台（37 項）
+python tests/live_probe.py                 :: 真 Chrome，驗 PROBE_JS、R1 誘餌與救援設定切換（38 項）
+python tests/live_webui.py                 :: 真 Chrome，驗控制台、救援設定、單次／循環按鈕、可改網址與選項記憶（51 項）
 python tests/live_webui.py --shots         :: 同上，額外把四個分頁截圖存到 temp
+python tests/live_one_cycle.py             :: 真 Chrome，用本地假頁面跑完整單次流程（含 TURN 2 reload 與確認彈窗，12 項）
 ```
 
-`live_webui` 實測 **37/37** 全過，包括：頁面載入且**沒有任何 JS 例外或 console error**、
+`live_webui` 實測 **51/51** 全過，包括：頁面載入且**沒有任何 JS 例外或 console error**、
 SSE 顯示已連線、後端 `RT.emit()` 的日誌即時出現在日誌頁、後端數字（場數／回合／輪詢
 次數／Chrome port）即時反映到前端、閒置與執行中的按鈕 disable 狀態都對、設定頁渲染出
-全部 46 個欄位（含「進階」折疊區）、休息倒數以 `mm:ss` 顯示、未知階段照樣顯示不爆、
-「列表 URL」欄位填錯會在前端擋下、填對會跟著 `POST /api/start` 送出去。
+全部 47 個欄位（含「進階」折疊區）、休息倒數以 `mm:ss` 顯示、未知階段照樣顯示不爆、
+「列表 URL」欄位填錯會在前端擋下、填對會跟著 `POST /api/start` 送出去，
+救援設定下拉預設為 1，選 3 時也會跟著啟動請求送出。
+控制頁選項也會寫入 `localStorage`，重新整理後救援設定 4、列表 URL、勾選項與最多場數
+都成功還原。
+「執行一輪」與「循環執行」按鈕在閒置時可按、執行中會停用，按下會單獨
+`POST /api/one_cycle`，分別送出 `loop=false`／`loop=true` 與自訂目標網址
+（不把控制頁的持久化選項混進去）；重新整理後自訂網址也會還原。
+
+`live_one_cycle` 實測 **12/12** 全過：用真 headless Chrome 和 CDP 滑鼠事件，在本地假
+GBF 頁面依序點擊サポーター OK → FULL → 等畫面轉到 TURN 2 → reload 停 FULL AUTO →
+右上 menu → 撤退 → 確認 OK，並確認最後認得 `.prt-command-end.retire`、狀態有跨 reload
+保存；也確認第一次 menu 點擊被遮罩接走後會重試、真正的 `.pop-result-withdraw` 確認
+彈窗才按 OK、普通彈窗的 OK 不會被當成撤退確認、有重疊 menu 節點時仍找到真正可點的
+那個，以及 popup 外層 `pointer-events:none` 不影響子按鈕。循環模式的「開結果連結 →
+嘗試進場，未觸發就重試」由離線 `OneCycleTests` 覆蓋。
 
 `live_selftest` 實測 **26/26** 全過，包括：CDP 送出的滑鼠事件是 `isTrusted: true`、
 截圖大小 == viewport 大小、`list_cards()` 解析出名稱／HP／人數、非前景時畫面照常更新。
 
-`live_probe` 實測 **31/31** 全過，包括：`PROBE_JS` 是合法 JS 且執行得起來、
+`live_probe` 實測 **38/38** 全過，包括：`PROBE_JS` 是合法 JS 且執行得起來、
 回合變化讀得到、彈窗與結算頁判定正確、**captcha iframe 與 `.g-recaptcha` 節點都抓得到**、
 乾淨頁面不誤報、一次 `battle_state()` 確實只打 1 次 `Runtime.evaluate`、
-以及 R1 的四種誘餌都會被正確跳過（而正常元素沒有被誤殺）。
+以及 R1 的四種誘餌都會被正確跳過（而正常元素沒有被誤殺）、救援設定 1／2 的選中狀態
+讀得到、實際用 CDP 點擊可切到設定 2 與設定 4、已在設定 2 時不重複點擊。
 
 > 這支是這次新增的。原本的 `live_selftest.py` 在 DOM 改寫後就壞了（還在呼叫已經
 > 不存在的 `read_layout()` / `scroll_down()` / `click(x, y)`），這次一併修好。
