@@ -245,24 +245,49 @@ def bind(port, prefer_id=None):
     return TAB
 
 
+def _send_cdp(method, params=None, timeout=None):
+    if isinstance(TAB, cdp.CDP):
+        try:
+            return TAB.send(method, params, timeout, cancel_event=RT.stop_event)
+        except cdp.CDPCancelled as e:
+            raise StopRequested('使用者要求立即停止') from e
+    return TAB.send(method, params, timeout)
+
+
+def _evaluate_cdp(expression, timeout=None):
+    if isinstance(TAB, cdp.CDP):
+        try:
+            return TAB.evaluate(expression, timeout, cancel_event=RT.stop_event)
+        except cdp.CDPCancelled as e:
+            raise StopRequested('使用者要求立即停止') from e
+    return TAB.evaluate(expression, timeout)
+
+
 def cdp_call(method, params=None, timeout=None):
     """只用於安全的讀取／導航 command（這類 command 才可以在斷線重連後重試）。"""
     global TAB
     try:
-        return TAB.send(method, params, timeout)
+        return _send_cdp(method, params, timeout)
     except (ConnectionError, TimeoutError, OSError):
+        check_stop()
         log('！CDP 連線斷了 -> 重新連線')
         bind(PORT, TARGET_ID)
-        return TAB.send(method, params, timeout)
+        return _send_cdp(method, params, timeout)
 
 
 def evaluate(expression, timeout=None):
     try:
-        return TAB.evaluate(expression, timeout)
+        return _evaluate_cdp(expression, timeout)
     except (ConnectionError, TimeoutError, OSError):
+        check_stop()
         log('！CDP 連線斷了 -> 重新連線')
         bind(PORT, TARGET_ID)
-        return TAB.evaluate(expression, timeout)
+        return _evaluate_cdp(expression, timeout)
+
+
+def send_input(method, params=None, timeout=None):
+    """送出不可安全重試的輸入；立即停止時取消尚未完成的 CDP 等待。"""
+    return _send_cdp(method, params, timeout)
 
 
 def page_url():
@@ -343,7 +368,7 @@ def check_challenge(state):
 
 
 # ===================== 安全停止：留下完整案發現場 =====================
-def _notify(message, title='GBF CDP 已停止'):
+def _notify(message, title='GBF CDP 已停止', urgent=False):
     """本機通知：console bell + Windows 系統嗶聲（不阻塞、不搶焦點）。
 
     CFG['notify_popup'] 打開才會額外跳一個 MessageBox。
@@ -357,8 +382,14 @@ def _notify(message, title='GBF CDP 已停止'):
     def _beep():
         try:
             import winsound
-            for freq in (880, 660, 880):
-                winsound.Beep(freq, 180)
+            if urgent:
+                # 驗證頁需要立刻引起注意；重複播放交替高低音，使用系統音量。
+                for _ in range(6):
+                    winsound.Beep(1350, 450)
+                    winsound.Beep(720, 450)
+            else:
+                for freq in (880, 660, 880):
+                    winsound.Beep(freq, 180)
         except Exception:
             pass
 
@@ -393,6 +424,9 @@ def stop_and_capture(reason, kind='stop', extra=None, capture=True):
     """
     global STOPPED
     STOPPED = True
+    if kind == 'captcha':
+        # 先鳴警報，再做可能較慢的截圖與現場記錄。
+        _notify('偵測到驗證頁，已停止自動輸入。%s' % reason, urgent=True)
     stamp = time.strftime('%Y-%m-%d %H:%M:%S')
     url = title = ''
     try:
@@ -451,7 +485,8 @@ def stop_and_capture(reason, kind='stop', extra=None, capture=True):
                      else 'stopping')
     except Exception:
         pass
-    _notify('%s\n%s' % (reason, url or ''))
+    if kind != 'captcha':
+        _notify('%s\n%s' % (reason, url or ''))
     return record
 
 
@@ -729,7 +764,7 @@ def anim_skip_reason(txt, skips_done, waited, force_due):
 
 # ===================== 輸入（CDP，不移動實體游標） =====================
 def _dispatch(mouse_type, x, y, buttons, button='none', click_count=0):
-    TAB.send('Input.dispatchMouseEvent', {
+    send_input('Input.dispatchMouseEvent', {
         'type': mouse_type,
         'x': float(x),
         'y': float(y),
@@ -2216,6 +2251,36 @@ def _one_cycle_login_screen(txt):
         or ('ログイン' in txt and 'キャンセル' in txt)
 
 
+def _wait_for_gbf_page(timeout=30.0):
+    """Chrome may expose its initial about:blank target before the game URL loads.
+
+    The one-cycle UI starts a new Chrome and binds as soon as DevTools is ready.
+    DevTools readiness can precede page navigation, so don't treat that short
+    startup window as a permanent non-GBF page.
+    """
+    deadline = time.time() + float(timeout)
+    last_url, last_title = '', ''
+    while time.time() < deadline:
+        check_stop()
+        try:
+            last_url, last_title = page_info()
+            if ((not CFG['url_marker'] or CFG['url_marker'] in last_url)
+                    and any(m in last_title for m in CFG['title_markers'])):
+                try:
+                    RT.set_chrome(connected=True, url=last_url, title=last_title)
+                except Exception:
+                    pass
+                return True
+        except (CaptchaDetected, StopRequested, NeedsLogin):
+            raise
+        except Exception as e:
+            log('單次流程：等待 GBF 分頁載入（略過這次讀取）', repr(e))
+        sleep_i(0.25)
+    log('單次流程：等待 GBF 分頁逾時（url=%s title=%s）' %
+        ((last_url or '')[:100], (last_title or '')[:80]))
+    return False
+
+
 def _wait_one_cycle_supporter(target, timeout=45.0):
     """等目標網址的サポーター畫面；任何不確定（非目標網址、登入頁）都不回 True。"""
     deadline = time.time() + float(timeout)
@@ -2553,6 +2618,13 @@ def run_one_cycle(url=None, loop=False):
         return '單次流程未開始：目標網址格式不允許'
     set_phase('one_cycle')
     check_stop()
+    # A fresh Chrome can answer CDP before the game finishes navigating away
+    # from about:blank. Wait briefly before the safe-page check below.
+    if not _wait_for_gbf_page():
+        global KEEP_CHROME
+        KEEP_CHROME = True
+        log('單次流程：GBF 分頁尚未載入；保留 Chrome 供檢查後重試')
+        return '單次流程未開始：GBF 分頁載入逾時（Chrome 已保留）'
     # 不從別人的戰鬥中動手：避免把正在打的 raid 導航掉。
     try:
         st = _battle_state_raw()
@@ -2810,7 +2882,9 @@ def run_session(opts=None):
     except NeedsLogin as e:
         reason = '需要手動登入一次：在 GBF 那個 Chrome 視窗登入後，再按「開始」'
         end_phase = 'needs_login'
+        KEEP_CHROME = True
         log('！ %s（%s）' % (reason, e))
+        log('保留 Chrome 供手動登入；登入完成後可直接再按「開始」')
     except KeyboardInterrupt:
         reason = '使用者中斷（Ctrl+C）'
         log('收到 Ctrl+C -> 收尾')

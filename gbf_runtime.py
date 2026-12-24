@@ -77,6 +77,7 @@ class Runtime(object):
         self._lock = threading.RLock()
         self._cond = threading.Condition(self._lock)
         self._file_lock = threading.Lock()
+        self._stop_now_event = threading.Event()
 
         # ---- 日誌 ----
         self._log = deque(maxlen=LOG_CAPACITY)
@@ -344,6 +345,7 @@ class Runtime(object):
             self.finished_at = None
             self.reason = None
             self.stop_mode = None
+            self._stop_now_event.clear()
             self.paused = False
             self.options = dict(options or {})
             self._stats = self._default_stats()
@@ -359,6 +361,7 @@ class Runtime(object):
             self.finished_at = time.time()
             self.reason = reason
             self.stop_mode = None
+            self._stop_now_event.clear()
             self.paused = False
             self.phase = phase
             self.phase_since = time.time()
@@ -371,17 +374,25 @@ class Runtime(object):
             if self.stop_mode == 'now':
                 return self.stop_mode
             self.stop_mode = mode
+            if mode == 'now':
+                self._stop_now_event.set()
             self._cond.notify_all()
         return mode
 
     def clear_stop(self):
         with self._lock:
             self.stop_mode = None
+            self._stop_now_event.clear()
             self._cond.notify_all()
 
     @property
     def stop_requested(self):
         return self.stop_mode is not None
+
+    @property
+    def stop_event(self):
+        """可供阻塞等待使用的立即停止事件。"""
+        return self._stop_now_event
 
     def set_paused(self, value):
         with self._lock:
@@ -470,8 +481,7 @@ class Runtime(object):
 
         刻意寫成「固定分段數」而不是「跑到 deadline 為止」：
 
-        - 每段之間檢查一次停止旗標，所以 `sleep_i(200)` 會在 0.25 秒內回應
-          「立即停止」，而不是等三分鐘。
+        - Event.wait 可由停止請求直接喚醒，不必等分段 sleep 結束。
         - 不會因為時鐘被凍結／被測試 mock 掉而無限打轉（分段數是算出來的，
           不是靠時間前進才收斂）。舊版的 `time.sleep(175~200)` 是完全無法
           中斷的。
@@ -486,14 +496,15 @@ class Runtime(object):
         steps = max(1, int(math.ceil(seconds / chunk)))
         per = seconds / steps
         for _ in range(steps):
-            if self.stop_mode == 'now':
+            if self._stop_now_event.is_set():
                 return False
-            time.sleep(per)
-        return self.stop_mode != 'now'
+            if self._stop_now_event.wait(per):
+                return False
+        return not self._stop_now_event.is_set()
 
     def check_stop(self):
         """在等待迴圈裡呼叫：被要求立即停止就拋 StopRequested。"""
-        if self.stop_mode == 'now':
+        if self._stop_now_event.is_set():
             raise StopRequested('使用者要求立即停止')
 
     def wait_if_paused(self, timeout=None):
@@ -502,11 +513,11 @@ class Runtime(object):
             return True
         started = time.monotonic()
         while self.paused:
-            if self.stop_mode == 'now':
+            if self._stop_now_event.is_set():
                 raise StopRequested('使用者要求立即停止')
             if timeout is not None and time.monotonic() - started > timeout:
                 return False
-            time.sleep(0.2)
+            self._stop_now_event.wait(0.05)
         return True
 
     # ------------------------------------------------------------------

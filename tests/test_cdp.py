@@ -10,6 +10,7 @@
 import ast
 import base64
 import hashlib
+import io
 import json
 import os
 import re
@@ -442,6 +443,27 @@ class GameLogicTests(unittest.TestCase):
         with self.assertRaises(g.CaptchaDetected):
             g.read_text()
 
+    def test_urgent_notification_plays_repeated_alert_tones(self):
+        calls = []
+        sound = type('Sound', (), {
+            'Beep': staticmethod(lambda frequency, duration: calls.append((frequency, duration)))
+        })
+
+        class ImmediateThread(object):
+            def __init__(self, target, daemon=False):
+                self.target = target
+
+            def start(self):
+                self.target()
+
+        with mock.patch.dict(sys.modules, {'winsound': sound}), \
+             mock.patch.object(g.threading, 'Thread', ImmediateThread), \
+             mock.patch.object(g.sys, 'stdout', io.StringIO()), \
+             mock.patch.dict(g.CFG, {'notify_popup': False}):
+            g._notify('驗證頁', urgent=True)
+        self.assertEqual(len(calls), 12)
+        self.assertEqual(calls[0][1], 450)
+
     # ---- 選卡規則 ----
     def test_hp_thresholds_and_priority(self):
         self.assertTrue(g.ok_cand({'hp': 50, 'count': 2, 'ym': 555}))
@@ -549,7 +571,7 @@ class GameLogicTests(unittest.TestCase):
         with mock.patch.object(g, 'log'), \
              mock.patch.object(g, 'click_ok',
                                side_effect=lambda *a: order.append(('ok',))), \
-             mock.patch.object(g.time, 'sleep',
+             mock.patch.object(g.RT.stop_event, 'wait',
                                side_effect=lambda s: order.append(('sleep', s))), \
              mock.patch.object(g, 'return_to_list',
                                side_effect=lambda *a: order.append(('back',))):
@@ -563,6 +585,26 @@ class GameLogicTests(unittest.TestCase):
         self.assertTrue(lo <= total <= hi, '總休息時間 %.1f 秒應落在 %s~%s' % (total, lo, hi))
         self.assertTrue(all(0 < s <= 10.0 for s in sleeps),
                         '每一段都應該是短分段（這樣才中斷得掉）：%r' % (sleeps,))
+
+    def test_cdp_wait_can_be_cancelled_by_immediate_stop(self):
+        session = cdp.CDP.__new__(cdp.CDP)
+        session._cv = threading.Condition()
+        session._pending = {}
+        session._next_id = 1
+        session._closed = False
+        session._error = None
+        session.timeout = 5.0
+        session.ws = type('SocketStub', (), {'send_text': lambda self, text: None})()
+        cancel = threading.Event()
+        timer = threading.Timer(0.03, cancel.set)
+        timer.start()
+        started = time.monotonic()
+        try:
+            with self.assertRaises(cdp.CDPCancelled):
+                session.send('Runtime.evaluate', timeout=5, cancel_event=cancel)
+        finally:
+            timer.cancel()
+        self.assertLess(time.monotonic() - started, 0.3)
 
     def test_max3_dialog_ignores_normal_list(self):
         g.TAB = FakeTab()
@@ -824,9 +866,23 @@ class AssistPresetTests(unittest.TestCase):
 class OneCycleTests(unittest.TestCase):
     def setUp(self):
         self._tab = g.TAB
+        self._wait_page = mock.patch.object(g, '_wait_for_gbf_page', return_value=True)
+        self._wait_page.start()
 
     def tearDown(self):
+        self._wait_page.stop()
         g.TAB = self._tab
+
+    def test_wait_for_gbf_page_retries_the_initial_blank_target(self):
+        snapshots = [('', ''),
+                     ('https://game.granbluefantasy.jp/', 'グランブルーファンタジー')]
+        times = iter([0.0, 0.0, 1.0])
+        with mock.patch.object(g, 'page_info', side_effect=lambda: snapshots.pop(0)), \
+             mock.patch.object(g.time, 'time', side_effect=lambda: next(times)), \
+             mock.patch.object(g, 'sleep_i'), \
+             mock.patch.object(g, 'check_stop'), \
+             mock.patch.object(g, 'log'):
+            self.assertTrue(g._wait_for_gbf_page(timeout=30.0))
 
     def test_default_target_is_the_requested_supporter_url(self):
         self.assertEqual(
@@ -1707,6 +1763,7 @@ class FreshUserTests(unittest.TestCase):
         self._list_url = g.LIST_URL
         self._cfg = dict(g.CFG)
         self._chrome = dict(gbf_runtime.RT.chrome)
+        self._keep_chrome = g.KEEP_CHROME
         gbf_runtime.RT.clear_stop()
         gbf_runtime.RT.session_finish('測試重置', phase='idle')
 
@@ -1715,6 +1772,7 @@ class FreshUserTests(unittest.TestCase):
         g.LIST_URL = self._list_url
         g.CFG.clear()
         g.CFG.update(self._cfg)
+        g.KEEP_CHROME = self._keep_chrome
         # run_session() 會把 RT.chrome.port 設成 1；不還原的話會污染後面的 webui 測試
         gbf_runtime.RT.chrome.clear()
         gbf_runtime.RT.chrome.update(self._chrome)
@@ -1805,6 +1863,16 @@ class FreshUserTests(unittest.TestCase):
         self.assertEqual(snap['session']['phase'], 'needs_login')
         self.assertEqual(snap['session']['phase_label'], '需要手動登入')
         self.assertFalse(snap['session']['running'])
+
+    def test_needs_login_keeps_chrome_open_for_manual_login(self):
+        with mock.patch.object(g, 'read_text', return_value='トップページ'), \
+             mock.patch.object(g.cdp, 'find_bookmark_url', return_value=None), \
+             mock.patch.object(g, 'run', side_effect=g.NeedsLogin('登入畫面')), \
+             mock.patch.object(g, 'shutdown') as shutdown:
+            reason = self._session(keep_chrome=False)
+        self.assertIn('手動登入', reason)
+        self.assertTrue(g.KEEP_CHROME)
+        shutdown.assert_called_once_with()
 
     def test_run_raises_needs_login_instead_of_retrying(self):
         """登入畫面要在 run() 裡直接往上拋，不能被 `except Exception` 當成錯誤重試。"""

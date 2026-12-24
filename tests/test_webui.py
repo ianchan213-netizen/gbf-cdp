@@ -558,6 +558,25 @@ class ConfigTests(BaseCase):
 
 # ===================== 執行控制 =====================
 class SessionControlTests(BaseCase):
+    def test_immediate_stop_wakes_long_runtime_wait(self):
+        runtime = gbf_runtime.Runtime()
+        ready = threading.Event()
+        result = []
+
+        def wait_long():
+            ready.set()
+            result.append(runtime.sleep_i(30.0))
+
+        worker = threading.Thread(target=wait_long)
+        worker.start()
+        self.assertTrue(ready.wait(1.0))
+        started = time.monotonic()
+        runtime.request_stop('now')
+        worker.join(0.3)
+        self.assertFalse(worker.is_alive(), '立即停止應該喚醒等待中的工作')
+        self.assertEqual(result, [False])
+        self.assertLess(time.monotonic() - started, 0.3)
+
     def setUp(self):
         super().setUp()
         self.calls = []

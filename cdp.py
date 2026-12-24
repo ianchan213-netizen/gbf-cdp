@@ -44,6 +44,10 @@ class CDPError(RuntimeError):
         super().__init__('%s failed: %s' % (method, json.dumps(error)[:400]))
 
 
+class CDPCancelled(Exception):
+    """本機立即停止要求取消了等待中的 CDP 回應。"""
+
+
 # ============================ WebSocket (RFC 6455) ============================
 
 class WebSocket(object):
@@ -242,7 +246,9 @@ class CDP(object):
                 self._closed = True
                 self._cv.notify_all()
 
-    def send(self, method, params=None, timeout=None):
+    def send(self, method, params=None, timeout=None, cancel_event=None):
+        if cancel_event is not None and cancel_event.is_set():
+            raise CDPCancelled('CDP %s cancelled before send' % method)
         with self._cv:
             if self._closed:
                 raise ConnectionError('CDP 連線已斷：%r' % (self._error,))
@@ -254,6 +260,9 @@ class CDP(object):
         deadline = time.time() + (timeout or self.timeout)
         with self._cv:
             while self._pending.get(mid) is None:
+                if cancel_event is not None and cancel_event.is_set():
+                    self._pending.pop(mid, None)
+                    raise CDPCancelled('CDP %s wait cancelled by immediate stop' % method)
                 if self._closed:
                     self._pending.pop(mid, None)
                     raise ConnectionError('CDP 連線斷了（%s）：%r' % (method, self._error))
@@ -261,20 +270,20 @@ class CDP(object):
                 if remaining <= 0:
                     self._pending.pop(mid, None)
                     raise TimeoutError('CDP %s 等 %.0fs 都沒有回應' % (method, timeout or self.timeout))
-                self._cv.wait(min(0.2, remaining))
+                self._cv.wait(min(0.05, remaining))
             msg = self._pending.pop(mid)
         if 'error' in msg:
             raise CDPError(method, msg['error'])
         return msg.get('result', {})
 
-    def evaluate(self, expression, timeout=None):
+    def evaluate(self, expression, timeout=None, cancel_event=None):
         """Runtime.evaluate；不會 Runtime.enable。"""
         result = self.send('Runtime.evaluate', {
             'expression': expression,
             'returnByValue': True,
             'awaitPromise': False,
             'userGesture': False,
-        }, timeout)
+        }, timeout, cancel_event=cancel_event)
         details = result.get('exceptionDetails')
         if details:
             raise RuntimeError('JS 執行出錯：%s' % json.dumps(details)[:300])
