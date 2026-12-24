@@ -422,6 +422,40 @@ class GameLogicTests(unittest.TestCase):
         self.assertTrue(g.is_priority_candidate({'count': 1, 'hp': 90.0}))
         self.assertFalse(g.is_priority_candidate({'count': 2, 'hp': 99.0}))
 
+    def test_hp_thresholds_use_capacity_for_full_check(self):
+        # 2026-12-24 live：.prt-flees-in 是 1/6、1/18、5/30（不再固定 /6）。
+        # 30 人：≤10 → HP50、11–20 → HP70、21–29 → HP90；30/30 滿員。
+        self.assertTrue(g.ok_cand({'hp': 50, 'count': 3, 'cap': 30}))
+        self.assertFalse(g.ok_cand({'hp': 49.9, 'count': 10, 'cap': 30}))
+        self.assertTrue(g.ok_cand({'hp': 50, 'count': 10, 'cap': 30}))
+        self.assertTrue(g.ok_cand({'hp': 70, 'count': 11, 'cap': 30}))
+        self.assertFalse(g.ok_cand({'hp': 69.9, 'count': 20, 'cap': 30}))
+        self.assertTrue(g.ok_cand({'hp': 90, 'count': 21, 'cap': 30}))
+        self.assertFalse(g.ok_cand({'hp': 89.9, 'count': 21, 'cap': 30}))
+        self.assertFalse(g.ok_cand({'hp': 100, 'count': 30, 'cap': 30}))
+        # 18 人：≤6 → HP50、7–12 → HP70、13–17 → HP90；18/18 滿員。
+        self.assertTrue(g.ok_cand({'hp': 50, 'count': 6, 'cap': 18}))
+        self.assertFalse(g.ok_cand({'hp': 49.9, 'count': 6, 'cap': 18}))
+        self.assertTrue(g.ok_cand({'hp': 70, 'count': 12, 'cap': 18}))
+        self.assertTrue(g.ok_cand({'hp': 90, 'count': 13, 'cap': 18}))
+        self.assertFalse(g.ok_cand({'hp': 100, 'count': 18, 'cap': 18}))
+        self.assertFalse(g.ok_cand({'hp': 100, 'count': 0, 'cap': 30}))
+        # 6 人與沒有 cap 的舊資料：和以前完全一樣。
+        self.assertTrue(g.ok_cand({'hp': 50, 'count': 2, 'cap': 6}))
+        self.assertFalse(g.ok_cand({'hp': 49.9, 'count': 2}))
+        self.assertTrue(g.ok_cand({'hp': 90, 'count': 5}))
+        self.assertFalse(g.ok_cand({'hp': 100, 'count': 6}))
+
+    def test_card_scan_is_width_insensitive_and_reads_capacity(self):
+        js = g._js(g.CARDS_JS, raid='邂逅、黒銀の翼HL',
+                   card_sel='div.btn-multi-raid', match_name=True)
+        self.assertIn("normalize('NFKC')", js)
+        self.assertIn('toLowerCase()', js)
+        self.assertIn('RAID_NORM', js)
+        self.assertIn('const m2 = /([0-9]+)\\s*\\/\\s*([0-9]+)/', js)
+        self.assertIn('cap = parseInt(m2[2], 10)', js)
+        self.assertIn('count: count, cap: cap', js)
+
     def test_find_candidate_prefers_priority_then_first_normal(self):
         cards = [
             {'i': 0, 'count': 2, 'hp': 60, 'time': '00:30:00', 'request': 'normal'},

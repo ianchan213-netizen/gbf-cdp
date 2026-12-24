@@ -129,7 +129,7 @@ python gbf_webui.py
 | 救援設定 | 選卡規則 |
 |---|---|
 | **1** | **更新完成後，第一張卡直接進**：不看 Raid 名稱、HP、人數，不排序、不逐頁掃描。快速輪詢只在名單更新後才接受新卡，避免點到更新前的舊卡。 |
-| **2／3／4** | 沿用原本規則：各自使用自己的 Raid 名稱（設定頁可獨立修改）；`count ≤2 → HP ≥50`、`3–4 → HP ≥70`、`5 → HP ≥90`、`6/6` 跳過；`1/6` 且 `HP ≥90` 優先；掃到底再決定。 |
+| **2／3／4** | 各自使用自己的 Raid 名稱（全形／半形字母數字用 NFKC 正規化後比對，例如設定 `…HL` 可對到列表的 `…ＨＬ`）；HP 門檻以 6 人 raid 為基準、按 `.prt-flees-in` 的 `N/M` 容量換算（實測有 `/6`、`/18`、`/30`；30 人時上限 10、20 人，18 人時 6、12 人）：`≤ 2/6 → HP ≥50`、`≤ 4/6 → HP ≥70`、未滿員其餘 `HP ≥90`，**滿員（count ≥ 上限）跳過**；目前 1 人參戰且 `HP ≥90` 優先；掃到底再決定。 |
 
 四種救援設定的戰鬥流程都一樣：目前隊伍進場 → サポーター OK → FULL AUTO。
 更新按鈕、回列表、清未確認、休息與長動畫跳過也都沒有改。設定 1 只是把原本
@@ -231,7 +231,8 @@ python gbf_webui.py --verbose          :: 印出每個 HTTP 請求
 「不是列表頁 → 沒有列表 URL → 永遠回不去」的空轉。
 
 ⚠️ **救援設定 2／3／4 各自的「Raid 名稱」要對得上**：預設 2 是 `邂逅、黒銀の翼HL`、
-3 是 `禁望：ナロフィルミダス`、4 是 `シエテＨＬ`。名字對不上時列表上就找不到候選 ——
+3 是 `禁望：ナロフィルミダス`、4 是 `シエテＨＬ`（比對會做全形／半形正規化，設定的
+`HL` 也對得上列表的 `ＨＬ`）。名字對不上時列表上就找不到候選 ——
 日誌會連續印「沒有可打的候選」並列出它**實際看到的名字**，到「設定 → 目標」改對應的
 「救援設定 N Raid 名稱」即可。救援設定 1 完全不看名稱，不需要改這一項。
 
@@ -281,7 +282,7 @@ CDP 版：
 | 救援設定分頁 | `.btn-search-switch.slot1`～`.slot4`（控制台可選 1～4） |
 | 卡片 | `div.btn-multi-raid`，高 121、間距 129 |
 | HP% | `.prt-raid-gauge-inner` 的 `style="width: NN%"` |
-| 人數 | `.prt-flees-in` 文字（例：「3/6」） |
+| 人數 | `.prt-flees-in` 文字（例：「3/6」「1/18」「5/30」）→ 目前人數／上限；滿員看 cap，不再固定 `/6` |
 | 倒數 | `.prt-remaining-time` |
 | **回合數** | `#js-turn-num-count > div` 的 class `num-infoN`（TURN1→`num-info1`） |
 | FULL 按鈕 | `.btn-auto` (124, 415)；實測 (101,380) 會點擊到上面的 `prt-info-mask` |
@@ -581,7 +582,7 @@ full-auto 的自動召喚／技能有時動畫很長。偵測到 cut-in 就會 `
 | `GBF自動刷本CDP.bat` | 入口（命令列版） |
 | `GBF控制台.bat` | 入口（控制台版，會自動開瀏覽器） |
 | `config.json` | 你改過的設定（不納入 git） |
-| `tests/test_cdp.py` | 115 個離線測試（假 WebSocket server，不需要 Chrome 和遊戲；含 10 個「全新使用者」） |
+| `tests/test_cdp.py` | 117 個離線測試（假 WebSocket server，不需要 Chrome 和遊戲；含 10 個「全新使用者」） |
 | `tests/test_webui.py` | 53 個控制台離線測試（真的起一個 localhost 伺服器來打） |
 | `tests/live_selftest.py` | 真實 Chrome 整合測試（headless／`--headed` 離屏） |
 | `tests/live_probe.py` | 真實 Chrome 驗證 `PROBE_JS` 的語法與行為（本機沒有 node，只能這樣驗） |
@@ -591,7 +592,7 @@ full-auto 的自動召喚／技能有時動畫很長。偵測到 cut-in 就會 `
 ## 測試
 
 ```bat
-python -m unittest discover -s tests -v    :: 離線，168 項（115 + 53）
+python -m unittest discover -s tests -v    :: 離線，170 項（117 + 53）
 python tests/live_selftest.py              :: 真 Chrome，headless（26 項）
 python tests/live_selftest.py --headed     :: 真 Chrome，真窗（放到螢幕外）
 python tests/live_probe.py                 :: 真 Chrome，驗 PROBE_JS、R1 誘餌與救援設定切換（38 項）

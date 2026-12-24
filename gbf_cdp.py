@@ -1170,6 +1170,9 @@ CARDS_JS = """
   const RAID = __RAID__;
   const MATCH_NAME = __MATCH_NAME__;
   const out = [];
+  // 實測 raids 名字可能是全形「ＨＬ」，設定則常打成半形「HL」；NFKC 正規化後再比對。
+  const norm = (s) => String(s || '').normalize('NFKC').replace(/\\s+/g, ' ').trim().toLowerCase();
+  const RAID_NORM = norm(RAID);
   const cards = document.querySelectorAll(__CARD_SEL__);
   for (let i = 0; i < cards.length; i++) {
     const c = cards[i], r = c.getBoundingClientRect();
@@ -1179,14 +1182,20 @@ CARDS_JS = """
     if (!__visible(c)) continue;
     const q = (s) => { const e = c.querySelector(s); return e ? (e.textContent || '').trim() : ''; };
     const name = q('.txt-raid-name');
-    if (MATCH_NAME && RAID && name.indexOf(RAID) < 0) continue;
+    if (MATCH_NAME && RAID && norm(name).indexOf(RAID_NORM) < 0) continue;
     let hp = null;
     const g = c.querySelector('.prt-raid-gauge-inner');
     if (g) { const m = /([0-9.]+)%/.exec(g.style.width || ''); if (m) hp = parseFloat(m[1]); }
-    let count = null;
-    const m2 = /([1-9])\\/6/.exec(q('.prt-flees-in'));
-    if (m2) count = parseInt(m2[1], 10);
-    out.push({i: i, name: name, count: count, hp: hp,
+    let count = null, cap = null;
+    // 實測 2026-12-24：人數不再固定 /6 —— 同一張列表有 1/6、1/18、5/30。
+    // 讀成「目前人數 / 上限」；滿員與否用 cap 判斷。
+    const m2 = /([0-9]+)\\s*\\/\\s*([0-9]+)/.exec(q('.prt-flees-in'));
+    if (m2) {
+      count = parseInt(m2[1], 10);
+      cap = parseInt(m2[2], 10);
+      if (!(cap > 0)) cap = null;
+    }
+    out.push({i: i, name: name, count: count, cap: cap, hp: hp,
               time: q('.prt-remaining-time'), request: q('.txt-request'),
               top: Math.round(r.top), bottom: Math.round(r.bottom)});
   }
@@ -1321,21 +1330,29 @@ def ok_cand(v):
     hp, count = v.get('hp'), v.get('count')
     if hp is None or count is None:
         return False
-    if count <= 0 or count >= 6:          # 0 或 6/6 滿員都不點擊
+    if count <= 0:
         return False
+    # 人數上限不再固定 6：實測 1/6、1/18、5/30 都有。有 cap 用 cap，舊資料沒 cap 才用 6。
+    cap = v.get('cap')
+    if not isinstance(cap, (int, float)) or isinstance(cap, bool) or cap <= 0:
+        cap = 6
+    if count >= cap:                     # 滿員（舊制 6/6、新制 18/18 或 30/30）都不點擊
+        return False
+    # hp_thresholds 的人數上限是以 6 人 raid 為基準；18／30 人 raid 按容量比例換算
+    # （3/30 視同 1/6 以下、10/30 視同 2/6）。用乘法比，避免小數誤差。
     for max_n, min_hp in CFG['hp_thresholds']:
-        if count <= max_n:
+        if count * 6 <= cap * max_n:
             return hp >= min_hp
     return hp >= CFG['hp_thresholds'][-1][1]
 
 
 def is_priority_candidate(v):
-    """1/6 且 HP >= 90% 優先；沒有才使用 ok_cand 原規則。"""
+    """目前 1 人參戰且 HP >= 90% 優先（不論上限是 6、18 或 30 人）。"""
     return v['count'] == 1 and v['hp'] is not None and v['hp'] >= 90
 
 
 def find_candidate_on_list(max_scrolls=None):
-    """由頂掃到底：先選擇任何 1/6 HP90+；沒有就回傳第一個符合原規則的候選。"""
+    """由頂掃到底：先選擇任何 1 人參戰且 HP90+ 的；沒有就回傳第一個符合原規則的候選。"""
     if max_scrolls is None:
         max_scrolls = CFG['list_scroll_max']
     scroll_top()
