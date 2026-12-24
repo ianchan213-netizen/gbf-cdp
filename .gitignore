@@ -5,6 +5,7 @@ gbf_cdp.log
 .debug_port
 _page.png
 webui_url.txt
+webui_startup.log
 debug_*.png
 captcha_stop.png
 captcha_stop.json

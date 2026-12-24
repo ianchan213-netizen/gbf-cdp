@@ -695,7 +695,27 @@ def _open(url):
         print('（自動開瀏覽器失敗，請自己貼上面那條網址：%r）' % (e,))
 
 
+def _ensure_std_streams():
+    """pythonw 啟動時 sys.stdout／sys.stderr 是 None，print 會直接拋錯。
+
+    GBF控制台.bat 是用 pythonw 背景啟動（沒有 console）；把兩個 stream 接到
+    webui_startup.log，啟動訊息與 traceback 才不會消失、程式也不會一印就死。
+    """
+    if sys.stdout is not None and sys.stderr is not None:
+        return
+    try:
+        stream = open(os.path.join(HERE, 'webui_startup.log'), 'a', encoding='utf-8',
+                      errors='replace')
+    except OSError:
+        stream = open(os.devnull, 'w', encoding='utf-8')
+    if sys.stdout is None:
+        sys.stdout = stream
+    if sys.stderr is None:
+        sys.stderr = stream
+
+
 def main(argv=None):
+    _ensure_std_streams()
     if hasattr(sys.stdout, 'reconfigure'):
         try:
             sys.stdout.reconfigure(encoding='utf-8', errors='replace')

@@ -135,6 +135,21 @@ class ConsolePortTests(unittest.TestCase):
             srv = gbf_webui.ConsoleHTTPServer(('127.0.0.1', port), gbf_webui.Handler)
             srv.server_close()
 
+    def test_ensure_std_streams_gives_pythonw_safe_streams(self):
+        out, err = sys.stdout, sys.stderr
+        tmp = tempfile.mkdtemp(prefix='gbf-stdio-test-')
+        try:
+            with mock.patch.object(gbf_webui, 'HERE', tmp):
+                sys.stdout = None
+                sys.stderr = None
+                gbf_webui._ensure_std_streams()
+                self.assertIsNotNone(sys.stdout)
+                self.assertIsNotNone(sys.stderr)
+                print('pythonw-safe')      # pythonw 原本會在這裡拋 AttributeError
+        finally:
+            sys.stdout, sys.stderr = out, err
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 # ===================== 存取控制 =====================
 class AccessControlTests(BaseCase):

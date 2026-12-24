@@ -597,7 +597,7 @@ full-auto 的自動召喚／技能有時動畫很長。偵測到 cut-in 就會 `
 | `GBF控制台.vbs` | 無視窗啟動器：用隱藏視窗執行上面的 bat，連 cmd 閃一下都不會 |
 | `config.json` | 你改過的設定（不納入 git） |
 | `tests/test_cdp.py` | 117 個離線測試（假 WebSocket server，不需要 Chrome 和遊戲；含 10 個「全新使用者」） |
-| `tests/test_webui.py` | 54 個控制台離線測試（真的起一個 localhost 伺服器來打） |
+| `tests/test_webui.py` | 55 個控制台離線測試（真的起一個 localhost 伺服器來打） |
 | `tests/live_selftest.py` | 真實 Chrome 整合測試（headless／`--headed` 離屏） |
 | `tests/live_probe.py` | 真實 Chrome 驗證 `PROBE_JS` 的語法與行為（本機沒有 node，只能這樣驗） |
 | `tests/live_webui.py` | 真實 Chrome 驗證控制台（headless、走真的 REST／SSE／前端渲染） |
@@ -606,7 +606,7 @@ full-auto 的自動召喚／技能有時動畫很長。偵測到 cut-in 就會 `
 ## 測試
 
 ```bat
-python -m unittest discover -s tests -v    :: 離線，171 項（117 + 54）
+python -m unittest discover -s tests -v    :: 離線，172 項（117 + 55）
 python tests/live_selftest.py              :: 真 Chrome，headless（26 項）
 python tests/live_selftest.py --headed     :: 真 Chrome，真窗（放到螢幕外）
 python tests/live_probe.py                 :: 真 Chrome，驗 PROBE_JS、R1 誘餌與救援設定切換（38 項）
