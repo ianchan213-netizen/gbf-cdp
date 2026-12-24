@@ -104,6 +104,7 @@ token 可用兩種方式帶：
     "rest_remaining": null,       // 休息倒數秒數（float）或 null
     "rest_total": null,           // 這次休息總長（float）或 null
     "rest_until": null,           // 休息結束的 timestamp 或 null
+    "no_candidate_streak": 0,     // 連續幾輪找不到可打的候選（卡住時看這個）
     "last_error": null,           // {time, text} 或 null
     "last_action": null,          // {t, a, ...} 或 null（來自 note()）
     "trail": [],                  // 最近 20 筆動作（note() 的內容）
@@ -178,6 +179,7 @@ token 可用兩種方式帶：
 | `unclaimed` | 清理未確認バトル |
 | `rest` | 休息中 |
 | `paused` | 已暫停 |
+| `needs_login` | 需要手動登入 |
 | `stopping` | 停止中 |
 | `stopped` | 已停止 |
 | `error` | 異常結束 |

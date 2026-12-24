@@ -20,6 +20,7 @@ DEFAULTS = {
     'raid': 'シエテＨＬ',
     'url_marker': 'granbluefantasy',
     'title_markers': ('グランブルー', 'Granblue Fantasy', 'Granblue'),
+    'fallback_list_url': 'https://game.granbluefantasy.jp/#quest/assist',
 
     'card_sel': 'div.btn-multi-raid',
     'gauge_sel': '.prt-raid-gauge',
@@ -85,6 +86,9 @@ _S = [
     ('raid', '目標', 'Raid 名稱', '列表卡片名稱要包含這個字串（配合「設定4」的列表）。', 'str', {}),
     ('url_marker', '目標', '網址特徵', 'GBF 分頁的網址必須包含這個字串。', 'str', {'advanced': True}),
     ('title_markers', '目標', '標題特徵', '標題包含其中任一個字串才算 GBF 分頁（CAPTCHA 頁標題會變成英文，藉此分辨）。', 'str_list', {'advanced': True}),
+    ('fallback_list_url', '目標', '後備列表網址',
+     '找不到書籤「本」、啟動時也不在列表頁時，用這個網址回列表（留空＝不自動回列表）。'
+     '全新下載、第一次使用的人就是靠這一項才不會原地空轉。', 'str', {}),
 
     # ---- 救援一覧 ----
     ('hp_thresholds', '救援一覧', 'HP 門檻', '每列是「人數上限 → 最低 HP%」：人數 ≤ 第一欄時，HP 要高於第二欄才會被選。', 'pairs_int', {}),

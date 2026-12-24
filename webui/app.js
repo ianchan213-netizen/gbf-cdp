@@ -427,6 +427,7 @@
       'no_cleanup=' + yn(o.no_cleanup),
       'skip_cutin=' + yn(o.skip_cutin),
       'port=' + (o.port === null || o.port === undefined ? '自動' : o.port),
+      'list_url=' + (o.list_url ? o.list_url : '自動'),
       'keep_chrome=' + yn(o.keep_chrome),
       'notify=' + yn(o.notify)
     ].join('　');
@@ -705,12 +706,16 @@
     const maxBattles = maxBattlesRaw === '' ? 0 : Number(maxBattlesRaw);
     const portRaw = $('opt-port').value.trim();
     const port = portRaw === '' ? null : Number(portRaw);
+    const listUrlRaw = $('opt-list-url').value.trim();
 
     if (!Number.isInteger(maxBattles) || maxBattles < 0) {
       return { error: '「最多場數」必須是 0 或正整數（0 = 不限）。' };
     }
     if (port !== null && (!Number.isInteger(port) || port < 1 || port > 65535)) {
       return { error: '「debug port」必須是 1–65535 的整數，或留空。' };
+    }
+    if (listUrlRaw && !/^https?:\/\//i.test(listUrlRaw)) {
+      return { error: '「列表 URL」必須是 http(s):// 開頭的網址，或留空。' };
     }
     return {
       values: {
@@ -719,6 +724,7 @@
         no_cleanup: $('opt-no-cleanup').checked,
         skip_cutin: $('opt-skip-cutin').checked,
         port: port,
+        list_url: listUrlRaw || null,
         keep_chrome: $('opt-keep-chrome').checked,
         notify: $('opt-notify').checked
       }

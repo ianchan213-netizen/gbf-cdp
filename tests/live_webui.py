@@ -255,6 +255,9 @@ def main():
             'document.querySelectorAll("#cfg-form details").length') > 0)
         check('設定頁顯示設定檔路徑', 'config.json' in (browser.ev(
             'document.getElementById("cfg-status").textContent') or ''))
+        check('設定頁有「後備列表網址」（全新使用者不會原地空轉的關鍵）',
+              '後備列表網址' in (browser.ev(
+                  'document.getElementById("cfg-form").textContent') or ''))
         if shots:
             browser.screenshot(os.path.join(shots, 'config.png'))
 
@@ -312,6 +315,48 @@ def main():
             timeout=10)
         check('未知階段照樣顯示（fallback 不爆）', ok)
         gbf_runtime.RT.session_finish('整合測試結束', phase='idle')
+
+        # ---- 啟動表單：新的「列表 URL」欄位與前端驗證 ----
+        # 把 fetch 換成假的，這樣按「開始」只會記錄 payload，不會真的去開 Chrome。
+        browser.ev('''
+          window.__origFetch = window.fetch;
+          window.__sent = [];
+          window.fetch = function (url, opt) {
+            window.__sent.push({url: String(url), body: (opt && opt.body) || null});
+            return Promise.resolve(new Response(JSON.stringify({ok: true, started_at: 0}),
+              {status: 200, headers: {'Content-Type': 'application/json'}}));
+          };
+          true;
+        ''')
+        check('啟動表單有「列表 URL」欄位', browser.ev('!!document.getElementById("opt-list-url")'))
+        # 前面把 RT 設成「執行中」，前端要等 SSE 把 running=false 推過來才會啟用按鈕
+        check('停止後「開始」重新啟用', browser.wait_for(
+            '!document.getElementById("btn-start").disabled', timeout=10),
+            'disabled=%s' % browser.ev('document.getElementById("btn-start").disabled'))
+
+        bad = 'not-a-url'
+        browser.ev('document.getElementById("opt-list-url").value = %s' % json.dumps(bad))
+        browser.ev('document.getElementById("btn-start").click()')
+        time.sleep(0.4)
+        check('列表 URL 填錯時前端會先擋下來（不送出請求）',
+              browser.ev('window.__sent.length') == 0,
+              '竟然送了 %s 個請求' % browser.ev('window.__sent.length'))
+        check('而且會顯示中文錯誤訊息', '列表 URL' in (browser.ev(
+            'document.getElementById("control-msg").textContent') or ''))
+
+        good = 'https://game.granbluefantasy.jp/#quest/assist'
+        browser.ev('document.getElementById("opt-list-url").value = %s' % json.dumps(good))
+        browser.ev('document.getElementById("btn-start").click()')
+        time.sleep(0.6)
+        payload = browser.ev(
+            'window.__sent.length ? JSON.parse(window.__sent[0].body).list_url : null')
+        check('填對時 list_url 會跟著 POST /api/start 送出去', payload == good, repr(payload))
+        check('start 的 payload 也帶了其他選項',
+              browser.ev('window.__sent.length ? '
+                         'Object.keys(JSON.parse(window.__sent[0].body)).length : 0') >= 7,
+              repr(browser.ev('window.__sent.length ? '
+                              'JSON.parse(window.__sent[0].body) : null')))
+        browser.ev('window.fetch = window.__origFetch; document.getElementById("opt-list-url").value = ""; true;')
 
         # ---- 前端 console 不該有錯誤 ----
         errors = browser.errors()

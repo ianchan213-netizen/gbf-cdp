@@ -30,7 +30,9 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 import cdp          # noqa: E402
+import gbf_config   # noqa: E402
 import gbf_cdp as g  # noqa: E402
+import gbf_runtime  # noqa: E402
 
 
 # ===================== 假 Chrome / 假 WebSocket =====================
@@ -874,6 +876,151 @@ class InteractableTargetTests(unittest.TestCase):
 
     def tearDown(self):
         g.TAB = self._tab
+
+
+class FreshUserTests(unittest.TestCase):
+    """全新下載的人會遇到的情況：沒有 chrome-profile、沒有書籤「本」、還沒登入。"""
+
+    def setUp(self):
+        self._tab = g.TAB
+        self._list_url = g.LIST_URL
+        self._cfg = dict(g.CFG)
+        self._chrome = dict(gbf_runtime.RT.chrome)
+        gbf_runtime.RT.clear_stop()
+        gbf_runtime.RT.session_finish('測試重置', phase='idle')
+
+    def tearDown(self):
+        g.TAB = self._tab
+        g.LIST_URL = self._list_url
+        g.CFG.clear()
+        g.CFG.update(self._cfg)
+        # run_session() 會把 RT.chrome.port 設成 1；不還原的話會污染後面的 webui 測試
+        gbf_runtime.RT.chrome.clear()
+        gbf_runtime.RT.chrome.update(self._chrome)
+        gbf_runtime.RT.clear_stop()
+        gbf_runtime.RT.session_finish('測試結束', phase='idle')
+
+    def _session(self, **over):
+        """跑一次 run_session，把「一定會碰 Chrome」的部份全部換掉。"""
+        opts = {'port': 1, 'no_cleanup': True, 'keep_chrome': True}
+        opts.update(over)
+        patches = [
+            mock.patch.object(g, 'ensure_chrome', return_value=1),
+            mock.patch.object(g, 'bind'),
+            mock.patch.object(g, 'log'),
+            mock.patch.object(g, 'page_title', return_value='グランブルーファンタジー'),
+            mock.patch.object(g, 'page_url', return_value='https://game.granbluefantasy.jp/'),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        return g.run_session(opts)
+
+    def test_fallback_list_url_is_configured_and_editable(self):
+        self.assertTrue(g.CFG['fallback_list_url'])
+        self.assertTrue(g.CFG['fallback_list_url'].startswith('https://game.granbluefantasy.jp/'))
+        item = [i for i in gbf_config.SCHEMA if i['key'] == 'fallback_list_url']
+        self.assertEqual(len(item), 1, 'fallback_list_url 應該要出現在 UI 的設定 schema 裡')
+        self.assertEqual(item[0]['type'], 'str')
+
+    def test_session_uses_fallback_when_no_bookmark_and_not_on_list(self):
+        """沒有書籤、啟動時也不在列表頁 -> 用後備網址，而不是永遠回不去列表。"""
+        with mock.patch.object(g, 'read_text', return_value='トップページ\nクエスト'), \
+             mock.patch.object(g.cdp, 'find_bookmark_url', return_value=None), \
+             mock.patch.object(g, 'run') as run:
+            g.LIST_URL = None
+            self._session()
+        self.assertEqual(g.LIST_URL, g.CFG['fallback_list_url'])
+        self.assertTrue(run.called, '還是要真的進到主流程')
+
+    def test_session_prefers_the_current_page_over_the_fallback(self):
+        """啟動時那一頁本來就是列表 -> 用那一頁，不要多繞一次。"""
+        with mock.patch.object(g, 'read_text', return_value=LIST_TXT), \
+             mock.patch.object(g.cdp, 'find_bookmark_url', return_value=None), \
+             mock.patch.object(g, 'run'):
+            g.LIST_URL = None
+            self._session()
+        self.assertNotEqual(g.LIST_URL, g.CFG['fallback_list_url'])
+        self.assertIn('granbluefantasy', g.LIST_URL or '')
+
+    def test_session_prefers_the_bookmark_over_the_fallback(self):
+        with mock.patch.object(g, 'read_text', return_value='トップページ'), \
+             mock.patch.object(g.cdp, 'find_bookmark_url',
+                               return_value='https://game.granbluefantasy.jp/#quest/assist/bookmark'), \
+             mock.patch.object(g, 'run'):
+            g.LIST_URL = None
+            self._session()
+        self.assertIn('bookmark', g.LIST_URL or '')
+
+    def test_empty_fallback_means_no_list_url(self):
+        """使用者把後備網址清空 -> 維持舊行為（不要偷偷幫他決定）。"""
+        g.CFG['fallback_list_url'] = ''
+        with mock.patch.object(g, 'read_text', return_value='トップページ'), \
+             mock.patch.object(g.cdp, 'find_bookmark_url', return_value=None), \
+             mock.patch.object(g, 'run'):
+            g.LIST_URL = None
+            self._session()
+        self.assertIsNone(g.LIST_URL)
+
+    def test_needs_login_becomes_a_clear_end_reason(self):
+        """停在登入畫面 -> 結束原因要說「需要手動登入」，不是「正常結束」。"""
+        with mock.patch.object(g, 'read_text', return_value='トップページ'), \
+             mock.patch.object(g.cdp, 'find_bookmark_url', return_value=None), \
+             mock.patch.object(g, 'run', side_effect=g.NeedsLogin('登入畫面')):
+            reason = self._session()
+        self.assertIn('手動登入', reason)
+        snap = gbf_runtime.RT.snapshot()
+        self.assertEqual(snap['session']['phase'], 'needs_login')
+        self.assertEqual(snap['session']['phase_label'], '需要手動登入')
+        self.assertFalse(snap['session']['running'])
+
+    def test_run_raises_needs_login_instead_of_retrying(self):
+        """登入畫面要在 run() 裡直接往上拋，不能被 `except Exception` 當成錯誤重試。"""
+        g.TAB = FakeTab(texts=['ログインするアカウントを選択してください'])
+        g.LIST_URL = 'https://game.granbluefantasy.jp/#quest/assist'
+        with mock.patch.object(g, 'log'), mock.patch.object(g, 'scroll_top'):
+            with self.assertRaises(g.NeedsLogin):
+                g.run(dry=False)
+
+    def test_no_candidate_logs_the_names_it_saw(self):
+        """找不到候選時要說出「設定的名字」與「實際看到的名字」，不然查不下去。"""
+        g.TAB = FakeTab(cards=[{'i': 0, 'name': '別のボス', 'count': 6, 'hp': 100.0,
+                                'time': '00:10:00', 'request': '', 'top': 0, 'bottom': 100}])
+        logs = []
+        with mock.patch.object(g, 'log', side_effect=lambda *a: logs.append(' '.join(map(str, a)))), \
+             mock.patch.object(g, 'scroll_top'), \
+             mock.patch.object(g, 'scroll_step', return_value=False), \
+             mock.patch.object(g, '_scroll', return_value={'ok': True, 'after': 0, 'max': 0}), \
+             mock.patch.object(g.time, 'sleep'):
+            self.assertIsNone(g.find_candidate_on_list())
+        joined = '\n'.join(logs)
+        self.assertIn('沒有可打的候選', joined)
+        self.assertIn('別のボス', joined)
+        self.assertIn(g.CFG['raid'], joined)
+        self.assertIn('Raid 名稱', joined)
+
+    def test_card_scan_updates_the_cards_seen_stat(self):
+        g.TAB = FakeTab(cards=[{'i': 0, 'name': g.CFG['raid'], 'count': 1, 'hp': 95.0,
+                                'time': '00:10:00', 'request': '', 'top': 0, 'bottom': 100}])
+        with mock.patch.object(g, 'log'), mock.patch.object(g, 'scroll_top'), \
+             mock.patch.object(g, 'scroll_step', return_value=False), \
+             mock.patch.object(g.time, 'sleep'):
+            cand = g.find_candidate_on_list()
+        self.assertIsNotNone(cand)
+        self.assertEqual(gbf_runtime.RT.stats_get('cards_seen'), 1)
+
+    def test_view_log_includes_the_raid_name(self):
+        """view 那行要帶名稱 —— 沒有候選時第一個要看的就是它。"""
+        g.TAB = FakeTab(cards=[{'i': 3, 'name': 'シエテＨＬ', 'count': 2, 'hp': 40.0,
+                                'time': '00:10:00', 'request': 'r', 'top': 0, 'bottom': 100}])
+        logs = []
+        with mock.patch.object(g, 'log', side_effect=lambda *a: logs.append(' '.join(map(str, a)))), \
+             mock.patch.object(g, 'scroll_top'), \
+             mock.patch.object(g, 'scroll_step', return_value=False), \
+             mock.patch.object(g, '_scroll', return_value={'ok': True, 'after': 0, 'max': 0}), \
+             mock.patch.object(g.time, 'sleep'):
+            g.find_candidate_on_list()
+        self.assertTrue(any('シエテＨＬ' in line for line in logs), logs[:3])
 
 
 # ===================== 不污染遊戲頁面的全域 =====================

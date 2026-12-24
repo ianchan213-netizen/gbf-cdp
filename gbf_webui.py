@@ -33,10 +33,22 @@ import webbrowser
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-import gbf_cdp
-import gbf_config
-import gbf_runtime
-from gbf_runtime import RT
+try:
+    import gbf_cdp
+    import gbf_config
+    import gbf_runtime
+    from gbf_runtime import RT
+except ImportError as exc:
+    # 最常見的是：這台機器的 python 沒有裝 numpy／Pillow。給中文說明，
+    # 而不是丟一段 traceback 給第一次用的人看。
+    if 'numpy' in str(exc) or 'PIL' in str(exc):
+        sys.stderr.write(
+            '\n這個 Python 缺少 numpy／Pillow，控制台需要它們才能讀取畫面。\n'
+            '請先安裝：\n\n    %s -m pip install Pillow numpy\n\n'
+            '（或者直接用 GBF控制台.bat —— 它會自己挑一個真的裝好的 Python）\n\n'
+            % (sys.executable or 'python'))
+        raise SystemExit(1)
+    raise
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WEB_DIR = os.path.join(HERE, 'webui')

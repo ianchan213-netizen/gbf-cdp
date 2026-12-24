@@ -102,7 +102,7 @@ python gbf_webui.py
 |---|---|
 | 控制 | 開始／安全停止／立即停止／暫停、執行選項、即時狀態（階段、場數、回合、候選卡、輪詢次數、innerText 次數、長動畫跳過、休息倒數、最近動作／錯誤、Chrome 連線）、停止現場、最近 20 筆動作 |
 | 日誌 | SSE 即時日誌（搜尋、級別過濾、自動捲動、下載 log、搜尋整份 log 檔、插入標記） |
-| 設定 | 45 個設定欄位（依分組、校準用的座標收在「進階」折疊區）、儲存／還原預設／匯出／匯入 JSON |
+| 設定 | 46 個設定欄位（依分組、校準用的座標收在「進階」折疊區）、儲存／還原預設／匯出／匯入 JSON |
 | 說明 | 注意事項與快捷提示 |
 
 ![控制台日誌頁](webui/shots/log.png)
@@ -137,6 +137,26 @@ python gbf_webui.py --verbose          :: 印出每個 HTTP 請求
 
 > 控制台不會替你決定要不要開 Chrome：按「開始」之後走的是與命令列版**完全相同**的
 > `gbf_cdp.run_session()`，參數也一一對應。
+
+### 第一次使用（別人下載也一樣）
+
+這份 repo **不含任何人的登入狀態**（`chrome-profile/`、`config.json`、log、截圖全部不納入 git）。
+別人下載後第一次跑，流程是：
+
+1. 雙擊 `GBF控制台.bat` → 瀏覽器開控制台。
+2. 按「開始」→ 自動開一個帶 `chrome-profile/` 的 Chrome。**第一次會停在登入畫面**，
+   控制台階段顯示「**需要手動登入**」並結束（不是「正常結束」也不是錯誤）——
+   在那個 Chrome 視窗登入一次即可。
+3. 登入後，**手動開一次「救援依頼一覧」**，再按「開始」。
+
+之後就不用再登入了。回列表的網址會依序找：`--list-url`／控制台的「列表 URL」欄位 →
+書籤「本」→ 啟動時那一頁 → 設定裡的「**後備列表網址**」
+（預設 `https://game.granbluefantasy.jp/#quest/assist`）—— 所以全新的人也不會卡在
+「不是列表頁 → 沒有列表 URL → 永遠回不去」的空轉。
+
+⚠️ **「Raid 名稱」要對得上**：預設是 `シエテＨＬ`。你打的不是這隻，列表上就一張候選都
+找不到 —— 日誌會連續印「沒有可打的候選」並列出它**實際看到的名字**，
+到「設定 → 目標 → Raid 名稱」改掉即可。
 
 ## ⚠️ 兩個一定要知道的實測限制
 
@@ -393,6 +413,22 @@ div.btn-multi-raid              ← 卡片本體
 - 設定的版本號只有一個來源 `RT.config_rev`（同時用來讓 `PROBE_JS` 快取失效）——
   之前一度有兩個版本號，測試立刻抓到它們會不同步
 
+### R3-4. 「別人下載來用」的三個坑（實測後補的）
+
+自己用沒問題，不等於別人下載也能用。實際模擬「全新 profile、沒有書籤、人在首頁」之後
+抓到三個坑，都補掉了：
+
+| 坑 | 以前的結果 | 現在 |
+|---|---|---|
+| 沒有書籤「本」、啟動時也不在列表頁 → `LIST_URL` 是 `None` | **無限空轉**：每 4 秒重複「不是列表 → 沒有列表 URL，無法返回」，永遠不會前進；而且 UI 根本沒有地方可以補 | 依序找：`--list-url`／列表 URL 欄位 → 書籤「本」→ 啟動那頁 → **後備列表網址**（預設 `#quest/assist`）；UI 的啟動選項也多了「列表 URL」欄位 |
+| 全新 profile 沒有登入狀態，停在登入畫面 | 程式有停手，但 UI 的結束原因只寫「正常結束」，看不出是在等人 | 結束原因＝「**需要手動登入一次**…」、階段＝`needs_login`（`NeedsLogin` 例外，不會被當成錯誤重試 8 次） |
+| 別人打的不是 `シエテＨＬ` → 一張候選都找不到 | 一直刷新，沒有明顯原因 | 每一輪印出「設定的 Raid 名稱＝…」與「**實際看到的名稱：…**」，連續 3／10／30 輪再加一句叫你去改設定；`view` 那行也帶上名稱了 |
+
+另外 `python gbf_webui.py` 直接跑而沒裝 numpy／Pillow 時，本來會是一段 traceback，
+現在是一句中文說明＋`pip install` 指令。
+
+測試：`FreshUserTests` 10 項（離線，包含「模擬全新使用者不會再空轉」）。
+
 ## 長動畫跳過（**預設開啟**，`--no-skip-cutin` 可關）
 
 full-auto 的自動召喚／技能有時動畫很長。偵測到 cut-in 就會 `Page.reload`，
@@ -461,8 +497,8 @@ full-auto 的自動召喚／技能有時動畫很長。偵測到 cut-in 就會 `
 | `GBF自動刷本CDP.bat` | 入口（命令列版） |
 | `GBF控制台.bat` | 入口（控制台版，會自動開瀏覽器） |
 | `config.json` | 你改過的設定（不納入 git） |
-| `tests/test_cdp.py` | 65 個離線測試（假 WebSocket server，不需要 Chrome 和遊戲） |
-| `tests/test_webui.py` | 43 個控制台離線測試（真的起一個 localhost 伺服器來打） |
+| `tests/test_cdp.py` | 75 個離線測試（假 WebSocket server，不需要 Chrome 和遊戲；含 10 個「全新使用者」） |
+| `tests/test_webui.py` | 45 個控制台離線測試（真的起一個 localhost 伺服器來打） |
 | `tests/live_selftest.py` | 真實 Chrome 整合測試（headless／`--headed` 離屏） |
 | `tests/live_probe.py` | 真實 Chrome 驗證 `PROBE_JS` 的語法與行為（本機沒有 node，只能這樣驗） |
 | `tests/live_webui.py` | 真實 Chrome 驗證控制台（headless、走真的 REST／SSE／前端渲染） |
@@ -470,23 +506,24 @@ full-auto 的自動召喚／技能有時動畫很長。偵測到 cut-in 就會 `
 ## 測試
 
 ```bat
-python -m unittest discover -s tests -v    :: 離線，108 項（65 + 43）
+python -m unittest discover -s tests -v    :: 離線，120 項（75 + 45）
 python tests/live_selftest.py              :: 真 Chrome，headless（26 項）
 python tests/live_selftest.py --headed     :: 真 Chrome，真窗（放到螢幕外）
-python tests/live_probe.py                 :: 真 Chrome，驗 PROBE_JS 與 R1 誘餌（25 項）
-python tests/live_webui.py                 :: 真 Chrome，驗控制台（30 項）
+python tests/live_probe.py                 :: 真 Chrome，驗 PROBE_JS 與 R1 誘餌（31 項）
+python tests/live_webui.py                 :: 真 Chrome，驗控制台（37 項）
 python tests/live_webui.py --shots         :: 同上，額外把四個分頁截圖存到 temp
 ```
 
-`live_webui` 實測 **30/30** 全過，包括：頁面載入且**沒有任何 JS 例外或 console error**、
+`live_webui` 實測 **37/37** 全過，包括：頁面載入且**沒有任何 JS 例外或 console error**、
 SSE 顯示已連線、後端 `RT.emit()` 的日誌即時出現在日誌頁、後端數字（場數／回合／輪詢
 次數／Chrome port）即時反映到前端、閒置與執行中的按鈕 disable 狀態都對、設定頁渲染出
-全部 45 個欄位（含「進階」折疊區）、休息倒數以 `mm:ss` 顯示、未知階段照樣顯示不爆。
+全部 46 個欄位（含「進階」折疊區）、休息倒數以 `mm:ss` 顯示、未知階段照樣顯示不爆、
+「列表 URL」欄位填錯會在前端擋下、填對會跟著 `POST /api/start` 送出去。
 
 `live_selftest` 實測 **26/26** 全過，包括：CDP 送出的滑鼠事件是 `isTrusted: true`、
 截圖大小 == viewport 大小、`list_cards()` 解析出名稱／HP／人數、非前景時畫面照常更新。
 
-`live_probe` 實測 **25/25** 全過，包括：`PROBE_JS` 是合法 JS 且執行得起來、
+`live_probe` 實測 **31/31** 全過，包括：`PROBE_JS` 是合法 JS 且執行得起來、
 回合變化讀得到、彈窗與結算頁判定正確、**captcha iframe 與 `.g-recaptcha` 節點都抓得到**、
 乾淨頁面不誤報、一次 `battle_state()` 確實只打 1 次 `Runtime.evaluate`、
 以及 R1 的四種誘餌都會被正確跳過（而正常元素沒有被誤殺）。

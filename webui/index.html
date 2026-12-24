@@ -108,6 +108,14 @@
             <input type="number" id="opt-port" min="1" max="65535" step="1" placeholder="自動／沿用 .debug_port">
             <p class="help">留空 = 自動挑一個（或沿用上次的 .debug_port）；填了就沿用那個 Chrome。</p>
           </div>
+          <div class="field">
+            <label for="opt-list-url">列表 URL</label>
+            <input type="text" id="opt-list-url" placeholder="留空 = 自動（書籤「本」→ 啟動那頁 → 設定裡的後備值）">
+            <p class="help">
+              「救援依頼一覧」的網址。留空時依序找：書籤「本」→ 啟動時那一頁 → 設定頁的
+              「後備列表網址」（預設 <code>#quest/assist</code>）。回不去列表就是在這裡補。
+            </p>
+          </div>
         </div>
       </form>
     </div>
@@ -265,6 +273,12 @@
     <div class="card">
       <h2>使用說明與注意事項</h2>
       <ul class="help-list">
+        <li><b>第一次使用（重要）</b>：本專案不含任何人的登入狀態（<code>chrome-profile/</code> 不納入 git），
+          所以第一次按「開始」會停下來並顯示<b>「需要手動登入」</b> —— 請在那個自動開啟的 Chrome 視窗
+          登入一次，之後這個 profile 會記住。登入後<b>手動開一次「救援依頼一覧」</b>，再按「開始」。</li>
+        <li><b>「Raid 名稱」要對得上</b>：預設是 <code>シエテＨＬ</code>。你打的不是這隻的話，列表上
+          一張候選都找不到（日誌會連續印「沒有可打的候選」並列出它實際看到的名稱）——
+          請到「設定 → 目標 → Raid 名稱」改成你要的字串。</li>
         <li><b>不要最小化 Chrome</b>：最小化會讓 rAF 停止、畫面不更新；放到後面、放到另一邊、甚至放到螢幕外都沒有問題。</li>
         <li><b>驗證頁會自動安全停止</b>：偵測到 CAPTCHA／驗證頁時會立刻停止所有輸入，並留下完整案發現場（截圖、JSON、最近動作），請手動處理後再重新開始。</li>
         <li><b>debug port 等於完全控制</b>：只要那個 Chrome 開著 debug port，本機的任何程式都能完全控制它。不用就把它關掉（預設會在結束時收掉「本次啟動的」那一個）。</li>

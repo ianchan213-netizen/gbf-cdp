@@ -97,6 +97,14 @@ class TabLost(Exception):
     """GBF 分頁／CDP 連線不見了。"""
 
 
+class NeedsLogin(Exception):
+    """停在登入／帳號選擇／遊戲初始設定畫面：要人手介入，不是程式壞了。
+
+    刻意做成例外而不是 `return`：這樣 `run_session()` 才能把「結束原因」
+    講清楚（UI 顯示的是結束原因，不是 console 訊息）。
+    """
+
+
 TAB = None          # cdp.CDP 連線
 TARGET_ID = None    # 目前連線的 target id
 LIST_URL = None     # 返回列表要 navigate 到哪裡
@@ -1028,11 +1036,17 @@ def find_candidate_on_list(max_scrolls=None):
     sleep_i(rnd(0.2, 0.4))
     first_normal = None
     last_sig = None
+    seen_names = []          # 這輪掃到的卡片名稱（沒有候選時要告訴使用者他看到了什麼）
     for step in range(max_scrolls + 1):
         check_stop()
         cards = list_cards()
+        RT.stats(cards_seen=len(cards))
         log('view' if step == 0 else 'view(scroll%d)' % step,
-            [(c['i'], c['count'], c['hp'], c['request']) for c in cards])
+            [(c['i'], c['count'], c['hp'], (c.get('name') or '')[:14]) for c in cards])
+        for c in cards:
+            name = (c.get('name') or '').strip()
+            if name and name not in seen_names:
+                seen_names.append(name)
         eligible = [c for c in cards if ok_cand(c)]
         priority = next((c for c in eligible if is_priority_candidate(c)), None)
         if priority:
@@ -1052,6 +1066,13 @@ def find_candidate_on_list(max_scrolls=None):
                 break
             scroll_bottom()
         sleep_i(rnd(0.35, 0.6))
+    if first_normal is None:
+        # 這是全新使用者最常見的「什麼都沒發生」：raid 名稱對不上，或 HP／人數
+        # 都不到門檻。把「設定的名字」與「實際看到的名字」一起印出來，才查得下去。
+        log('！這輪沒有可打的候選。設定的 Raid 名稱＝%r' % CFG['raid'])
+        log('！列表上看到的名稱：%s' % ('、'.join(seen_names[:8]) if seen_names else '(一張卡都沒掃到)'))
+        log('！名字對不上就改「Raid 名稱」（控制台 → 設定）；都沒有卡就想一下'
+            '「設定4」的列表是不是空的，或 HP 門檻太高。')
     return first_normal
 
 
@@ -1297,6 +1318,7 @@ def run(dry=False):
     error_streak = 0
     offpage_streak = 0
     rebind_fail_streak = 0
+    no_cand_streak = 0
     while True:
         try:
             check_stop()                       # 「立即停止」：直接往上拋
@@ -1369,7 +1391,7 @@ def run(dry=False):
                     or ('ログイン' in txt and 'キャンセル' in txt):
                 log('！！！ 現在是 GBF 登入／帳號選擇畫面 -> 停手，請手動登入一次'
                     '（在彈出的那個 Chrome 視窗登入，之後這個 profile 會記住）')
-                return
+                raise NeedsLogin('現在是登入／帳號選擇畫面')
             if not is_list_screen(txt):
                 if is_result_screen(txt):
                     log('現在在勝利／結算畫面 -> 先走完結算')
@@ -1431,7 +1453,13 @@ def run(dry=False):
             set_phase('pick')
             cand = find_candidate_on_list()
             if not cand:
+                no_cand_streak += 1
+                RT.stats(no_candidate_streak=no_cand_streak)
+                if no_cand_streak in (3, 10, 30) or no_cand_streak % 50 == 0:
+                    log('！連續 %d 輪都找不到可打的候選 —— 最可能是「Raid 名稱」'
+                        '設錯（現在是 %r），或這個列表本來就沒有能打的。' % (no_cand_streak, CFG['raid']))
                 continue
+            no_cand_streak = 0
             log('CANDIDATE', cand)
             RT.stats(candidate=cand)
             set_phase('party')
@@ -1609,6 +1637,10 @@ def run(dry=False):
             # 「立即停止」：所有等待點都會拋這個，這裡就是它的終點。
             log('已收到立即停止要求（%s）-> 不再送出任何輸入' % e)
             return
+        except NeedsLogin:
+            # 要人手介入，不是「未預期例外」：直接往上拋給 run_session 決定結束原因
+            # （不這樣做的話會被下面的 `except Exception` 當成錯誤重試 8 次）。
+            raise
         except CaptchaDetected as e:
             stop_and_capture('偵測到 CAPTCHA／Access Verification：%s' % e, kind='captcha')
             return
@@ -1885,6 +1917,7 @@ def run_session(opts=None):
     profile = o['profile_dir'] or os.path.join(HERE, 'chrome-profile')
     reason = '正常結束'
     abnormal = False        # 非使用者意願的結束（例外、驗證頁、連線失效）→ phase=error
+    end_phase = None        # 有指定就用它（例如 needs_login），否則照 abnormal 決定
     set_phase('chrome')
     try:
         PORT = ensure_chrome(o)
@@ -1909,6 +1942,12 @@ def run_session(opts=None):
                 return '啟動時偵測到驗證頁'
             except Exception:
                 pass
+        if not LIST_URL and CFG['fallback_list_url']:
+            # 全新下載的人沒有書籤「本」、啟動時也不在列表頁 —— 以前的結果是
+            # 「永遠回不去列表」的無限空轉。這裡退回遊戲自己的救援依頼一覧網址。
+            LIST_URL = CFG['fallback_list_url']
+            log('列表 URL（書籤「本」與啟動那頁都不是列表 -> 用設定裡的後備值）', LIST_URL)
+            log('  這個網址不對的話：控制台「設定」→「後備列表網址」，或命令列 --list-url。')
 
         if not o['no_cleanup'] and not o['dry']:
             set_phase('cleanup')
@@ -1938,6 +1977,10 @@ def run_session(opts=None):
         reason = '結束：%s' % (e,)
         log('！ %s' % (e,))
         abnormal = True
+    except NeedsLogin as e:
+        reason = '需要手動登入一次：在 GBF 那個 Chrome 視窗登入後，再按「開始」'
+        end_phase = 'needs_login'
+        log('！ %s（%s）' % (reason, e))
     except KeyboardInterrupt:
         reason = '使用者中斷（Ctrl+C）'
         log('收到 Ctrl+C -> 收尾')
@@ -1958,7 +2001,8 @@ def run_session(opts=None):
             shutdown()
         except Exception as e:
             log('收尾失敗', repr(e))
-        RT.session_finish(reason, phase='error' if (abnormal or STOPPED) else 'stopped')
+        RT.session_finish(reason, phase=end_phase or
+                          ('error' if (abnormal or STOPPED) else 'stopped'))
         log('本次執行結束：%s（已打 %d 場）' % (reason, BATTLES_DONE))
     return reason
 
