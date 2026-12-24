@@ -68,6 +68,8 @@ class ServerHarness(object):
         head = {'Host': host or ('127.0.0.1:%d' % self.port)}
         if token is not None:
             head['X-GBF-Token'] = token
+        if method == 'POST' and not any(k.lower() == 'origin' for k in (headers or {})):
+            head['Origin'] = 'http://127.0.0.1:%d' % self.port
         payload = None
         if body is not None:
             payload = json.dumps(body).encode('utf-8')
@@ -187,6 +189,40 @@ class AccessControlTests(BaseCase):
             'POST', '/api/log/mark', {'text': 'x'},
             headers={'Origin': 'http://127.0.0.1:%d' % self.server.port})
         self.assertEqual(status, 200)
+
+    def test_post_without_origin_is_rejected(self):
+        status, data = self.server.json(
+            'POST', '/api/log/mark', {'text': 'x'}, headers={'Origin': ''})
+        self.assertEqual(status, 403)
+
+    def test_post_with_bad_content_length_is_rejected(self):
+        conn = http.client.HTTPConnection('127.0.0.1', self.server.port, timeout=5)
+        try:
+            conn.putrequest('POST', '/api/log/mark')
+            conn.putheader('Host', '127.0.0.1:%d' % self.server.port)
+            conn.putheader('X-GBF-Token', TOKEN)
+            conn.putheader('Origin', 'http://127.0.0.1:%d' % self.server.port)
+            conn.putheader('Content-Length', 'bad')
+            conn.endheaders()
+            response = conn.getresponse()
+            body = json.loads(response.read().decode('utf-8'))
+            self.assertEqual(response.status, 400)
+            self.assertIn('Content-Length', body['error'])
+        finally:
+            conn.close()
+
+    def test_verbose_log_redacts_query_token(self):
+        output = []
+        class Stream(object):
+            def write(self, value):
+                output.append(value)
+        handler = object.__new__(gbf_webui.Handler)
+        handler.server = type('Server', (), {'verbose': True})()
+        handler.address_string = lambda: '127.0.0.1'
+        with mock.patch.object(gbf_webui.sys, 'stderr', Stream()):
+            handler.log_message('"GET /api/events?t=secret-token HTTP/1.1" 200 -')
+        self.assertNotIn('secret-token', ''.join(output))
+        self.assertIn('<redacted>', ''.join(output))
 
     def test_path_traversal_is_blocked(self):
         for path in ('/static/../gbf_cdp.py', '/static/%2e%2e/gbf_cdp.py',
@@ -480,6 +516,16 @@ class ConfigTests(BaseCase):
         _status, after = self.server.json('GET', '/api/config')
         self.assertGreater(after['rev'], before['rev'])
         self.assertEqual(after['rev'], gbf_runtime.RT.config_rev)
+
+    def test_atomic_config_replace_failure_preserves_previous_file_and_cleans_temp(self):
+        with open(self.path, 'w', encoding='utf-8') as f:
+            f.write('{"previous": true}\n')
+        with mock.patch.object(gbf_config.os, 'replace', side_effect=OSError('replace failed')):
+            with self.assertRaisesRegex(OSError, 'replace failed'):
+                gbf_config.save({}, self.path)
+        with open(self.path, 'r', encoding='utf-8') as f:
+            self.assertEqual(f.read(), '{"previous": true}\n')
+        self.assertEqual(os.listdir(self.dir), ['config.json'])
 
     def test_reset_restores_defaults(self):
         self.server.json('POST', '/api/config', {'values': {'raid_2': 'X'}})

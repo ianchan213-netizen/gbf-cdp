@@ -319,23 +319,14 @@ CDP 版：
 
 用 `--dry` 可以隨時重新印出 viewport／卡片／各種按鈕的位置再校準。
 
-## 安全設計（反偵測考量）
+## 自動化與本機安全說明
 
-- **不會呼叫 `Runtime.enable` / `Page.enable`**
-  `Runtime.enable` 會裝 console 攔截器，是最經典的「有 CDP 掛著」偵測手法。
-  本版用到的 `Runtime.evaluate`、`Input.dispatchMouseEvent`、`Page.captureScreenshot`、
-  `Page.getLayoutMetrics`、`Page.reload`、`Page.navigate` **全部不 enable domain 也能使用**。
-- **不會加 `--enable-automation`**，所以沒有「Chrome is being controlled…」橫額，
-  `navigator.webdriver` 亦維持 false
-- **debug port 每次隨機**（20000–60000，開之前會探測佔用），不用 `9222`
-- 沒有 headless、沒有 Puppeteer／Selenium、沒有改 UA、沒有 JS 注入
-- 滑鼠是 `mouseMoved` → `mousePressed` → `mouseReleased` 完整序列（有 hover、有抖動、
-  有弧度路徑），事件是 `isTrusted: true`（離線測試有驗證）
-- 不用 `element.click()`／`dispatchEvent()`（`isTrusted: false`，最容易被抓到）
-- 一見到驗證頁（見下一節）立即停止所有輸入，儲存完整案發現場
+此程式透過 Chrome DevTools Protocol 控制瀏覽器並執行遊戲操作。瀏覽器或遊戲服務可能
+辨識自動化行為；這份程式不保證不被偵測，也不承諾符合遊戲服務規則。請先確認服務條款，
+並自行承擔帳號與遊戲進度的影響。遇到驗證或登入提示時請停止自動化並由使用者處理。
 
-⚠️ localhost 的 debug port 等於讓任何本機程式完全控制那個 Chrome。不用就關掉那個 Chrome
-（現在預設會自動關閉「本次啟動」的那一個，見下一節）。
+本機 CDP debug port 能讓連到該 port 的本機程式控制瀏覽器，因此只綁定 loopback，並在
+程式結束時清理本次啟動的 Chrome。不要把該 port 暴露到區域網路或網際網路。
 
 ## 本次強化（2026-12）
 

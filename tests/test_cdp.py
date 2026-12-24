@@ -131,6 +131,36 @@ class FakeChrome(threading.Thread):
 
 # ===================== WebSocket / CDP client =====================
 class WebSocketTests(unittest.TestCase):
+    def test_rejects_oversized_and_malformed_frames_before_reading_payload(self):
+        class FakeSocket(object):
+            def __init__(self, data):
+                self.data = data
+
+            def recv(self, size):
+                out, self.data = self.data[:size], self.data[size:]
+                return out
+
+        ws = cdp.WebSocket.__new__(cdp.WebSocket)
+        ws._buf = b''
+        ws.sock = FakeSocket(bytes([0x81, 0x7f]) + struct.pack('>Q', cdp.WS_MAX_FRAME + 1))
+        with self.assertRaisesRegex(ConnectionError, 'size limit'):
+            ws._read_frame()
+
+        ws._buf = b''
+        ws.sock = FakeSocket(bytes([0x81, 0x80]))  # server frames must not be masked
+        with self.assertRaisesRegex(ConnectionError, 'must not be masked'):
+            ws._read_frame()
+
+    def test_rejects_invalid_fragment_sequences_and_utf8(self):
+        ws = cdp.WebSocket.__new__(cdp.WebSocket)
+        ws._read_frame = lambda: (True, 0x0, b'x')
+        with self.assertRaisesRegex(ConnectionError, 'unexpected websocket continuation'):
+            ws.recv_message()
+
+        ws._read_frame = lambda: (True, 0x1, b'\xff')
+        with self.assertRaisesRegex(ConnectionError, 'valid UTF-8'):
+            ws.recv_message()
+
     def test_handshake_masking_and_split_frames(self):
         seen = {}
 

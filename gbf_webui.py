@@ -181,7 +181,11 @@ class Handler(BaseHTTPRequestHandler):
     # ---- 基本輸出 ----
     def log_message(self, fmt, *args):
         if getattr(self.server, 'verbose', False):
-            sys.stderr.write('%s - %s\n' % (self.address_string(), fmt % args))
+            message = fmt % args
+            # The startup token can be supplied as ?t= for EventSource. Never
+            # write that credential to verbose request logs.
+            message = re.sub(r'([?&]t=)[^&\s]+', r'\1<redacted>', message)
+            sys.stderr.write('%s - %s\n' % (self.address_string(), message))
 
     def _send(self, status, body, ctype, extra=None, head_only=False):
         self.send_response(status)
@@ -223,7 +227,7 @@ class Handler(BaseHTTPRequestHandler):
     def _origin_ok(self):
         origin = self.headers.get('Origin')
         if not origin:
-            return True                      # 同源請求／命令列工具不一定帶
+            return False
         port = self.server.server_address[1]
         return origin in ('http://127.0.0.1:%d' % port, 'http://localhost:%d' % port)
 
@@ -237,15 +241,24 @@ class Handler(BaseHTTPRequestHandler):
         return self.path.split('?', 1)[0]
 
     def _body(self):
+        if self.headers.get('Transfer-Encoding'):
+            raise ValueError('不接受 Transfer-Encoding 請求')
+        lengths = self.headers.get_all('Content-Length') or []
+        if len(lengths) != 1:
+            raise ValueError('需要唯一的 Content-Length 標頭')
         try:
-            length = int(self.headers.get('Content-Length') or 0)
+            length = int(lengths[0])
         except (TypeError, ValueError):
-            length = 0
-        if length <= 0:
+            raise ValueError('Content-Length 格式不正確')
+        if length < 0:
+            raise ValueError('Content-Length 不可為負數')
+        if length == 0:
             return {}
         if length > MAX_BODY:
             raise ValueError('請求內容過大')
         raw = self.rfile.read(length)
+        if len(raw) != length:
+            raise ValueError('請求內容未完整送達')
         if not raw:
             return {}
         try:
@@ -313,11 +326,12 @@ class Handler(BaseHTTPRequestHandler):
             self._error(400, str(e))
         except (BrokenPipeError, ConnectionResetError):
             pass
-        except Exception as e:                       # noqa: BLE001 - 任何錯誤都要回一個 JSON
+        except Exception:                            # noqa: BLE001 - 任何錯誤都要回一個 JSON
             try:
-                self._error(500, '伺服器內部錯誤：%r' % (e,))
+                self._error(500, '伺服器內部錯誤（詳情請查看本機日誌）')
             except Exception:
                 pass
+            RT.emit('！HTTP API 未預期錯誤：%s' % type(e).__name__, level='error')
             if getattr(self.server, 'verbose', False):
                 import traceback
                 traceback.print_exc()
@@ -338,7 +352,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def _serve_file(self, path, head_only=False):
         real = os.path.realpath(path)
-        if not real.startswith(os.path.realpath(WEB_DIR)) or not os.path.isfile(real):
+        try:
+            contained = os.path.commonpath((os.path.realpath(WEB_DIR), real)) == os.path.realpath(WEB_DIR)
+        except ValueError:
+            contained = False
+        if not contained or not os.path.isfile(real):
             self._error(404, '前端檔案不存在（webui/ 是不是還沒建立？）')
             return
         with open(real, 'rb') as f:

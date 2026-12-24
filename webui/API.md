@@ -41,7 +41,8 @@ token 可用兩種方式帶：
 其他防護（後端負責，前端不用管）：
 
 - `Host` 標頭必須是 `127.0.0.1:<port>` 或 `localhost:<port>`（防 DNS rebinding）
-- POST 的 `Origin`（若有）必須同源
+- POST 必須帶 `Origin`，且必須是本機控制台的同源網址
+- POST 必須帶單一合法 `Content-Length`；不接受 `Transfer-Encoding`，body 上限為 1 MB
 - 所有回應都帶 `Cache-Control: no-store`
 
 ---

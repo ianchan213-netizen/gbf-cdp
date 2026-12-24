@@ -13,4 +13,5 @@ stop_*.png
 stop_*.json
 chrome-profile/
 config.json
+config.json.*.tmp
 gbf_cdp.log.*

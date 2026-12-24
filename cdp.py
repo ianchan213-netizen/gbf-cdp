@@ -29,6 +29,8 @@ import time
 import urllib.request
 
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
+WS_MAX_FRAME = 16 * 1024 * 1024
+WS_MAX_MESSAGE = 64 * 1024 * 1024
 
 DEFAULT_URL = 'https://game.granbluefantasy.jp/'
 URL_MARKER = 'granbluefantasy'
@@ -99,6 +101,8 @@ class WebSocket(object):
     def _read_frame(self):
         head = self._read_exact(2)
         fin = bool(head[0] & 0x80)
+        if head[0] & 0x70:
+            raise ConnectionError('websocket reserved bits are not supported')
         opcode = head[0] & 0x0F
         masked = bool(head[1] & 0x80)
         length = head[1] & 0x7F
@@ -106,6 +110,16 @@ class WebSocket(object):
             length = struct.unpack('>H', self._read_exact(2))[0]
         elif length == 127:
             length = struct.unpack('>Q', self._read_exact(8))[0]
+            if length & (1 << 63):
+                raise ConnectionError('invalid websocket frame length')
+        if masked:
+            raise ConnectionError('server websocket frames must not be masked')
+        if length > WS_MAX_FRAME:
+            raise ConnectionError('websocket frame exceeds size limit')
+        if opcode not in (0x0, 0x1, 0x2, 0x8, 0x9, 0xA):
+            raise ConnectionError('invalid websocket opcode %d' % opcode)
+        if opcode >= 0x8 and (not fin or length > 125):
+            raise ConnectionError('invalid websocket control frame')
         mask = self._read_exact(4) if masked else None
         payload = self._read_exact(length) if length else b''
         if mask:
@@ -133,6 +147,8 @@ class WebSocket(object):
     def recv_message(self):
         """回傳一條完整文字訊息；收到 close 就回傳 None。"""
         chunks = []
+        message_opcode = None
+        message_size = 0
         while True:
             fin, opcode, payload = self._read_frame()
             if opcode == 0x8:
@@ -147,13 +163,27 @@ class WebSocket(object):
             if opcode == 0xA:
                 continue
             if opcode in (0x1, 0x2):
+                if message_opcode is not None:
+                    raise ConnectionError('new websocket message before continuation ended')
+                if opcode != 0x1:
+                    raise ConnectionError('binary websocket messages are not supported')
+                message_opcode = opcode
                 chunks = [payload]
+                message_size = len(payload)
             elif opcode == 0x0:
+                if message_opcode is None:
+                    raise ConnectionError('unexpected websocket continuation frame')
                 chunks.append(payload)
+                message_size += len(payload)
             else:
                 raise ConnectionError('unexpected websocket opcode %d' % opcode)
+            if message_size > WS_MAX_MESSAGE:
+                raise ConnectionError('websocket message exceeds size limit')
             if fin:
-                return b''.join(chunks).decode('utf-8', 'replace')
+                try:
+                    return b''.join(chunks).decode('utf-8')
+                except UnicodeDecodeError as exc:
+                    raise ConnectionError('websocket text message is not valid UTF-8') from exc
 
     def close(self):
         try:
