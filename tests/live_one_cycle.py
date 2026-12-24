@@ -13,6 +13,7 @@ import shutil
 import sys
 import tempfile
 import time
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
@@ -90,6 +91,11 @@ PAGE = """<!doctype html>
   <button id="decoy-ok" class="btn-usual-ok">OK</button>
 </div>
 
+<div id="result" hidden>
+  <h1>リザルト</h1>
+  <p>このバトルで獲得できる報酬はありません。</p>
+</div>
+
 <script>
   const $ = (id) => document.getElementById(id);
   let saved = null;
@@ -103,6 +109,7 @@ PAGE = """<!doctype html>
   st.leftBattle = !!st.leftBattle;
   st.reloads = st.reloads || 0;
   st.resultOpens = st.resultOpens || 0;
+  st.retireNextCount = st.retireNextCount || 0;
 
   function sync() {
     window.__events = st.events;
@@ -113,6 +120,7 @@ PAGE = """<!doctype html>
     window.__leftBattle = st.leftBattle;
     window.__reloadCount = st.reloads;
     window.__resultOpens = st.resultOpens;
+    window.__retireNextCount = st.retireNextCount;
     window.name = JSON.stringify(st);
   }
   sync();
@@ -130,9 +138,10 @@ PAGE = """<!doctype html>
     st.reloads += 1;
     sync();
   } else if (location.hash.indexOf('#result/empty/') === 0) {
-    $('top').hidden = false;
+    $('top').hidden = true;
     $('supporter').hidden = true;
     $('battle').hidden = true;
+    $('result').hidden = false;
     st.resultOpens += 1;
     sync();
   } else {
@@ -144,6 +153,11 @@ PAGE = """<!doctype html>
 
   window.addEventListener('hashchange', function () {
     if (location.hash.indexOf('#result/empty/') === 0) {
+      $('top').hidden = true;
+      $('supporter').hidden = true;
+      $('battle').hidden = true;
+      $('command-end').hidden = true;
+      $('result').hidden = false;
       st.resultOpens += 1;
       sync();
     }
@@ -189,6 +203,13 @@ PAGE = """<!doctype html>
     $('command-end').hidden = false;
     st.leftBattle = true;
     sync();
+  });
+  $('result-btn').addEventListener('click', function () {
+    // 實測：撤退完成畫面的「Next ▶」按一次 -> #result/empty/<同一個 raid id>
+    st.events.push('retire-next');
+    st.retireNextCount += 1;
+    sync();
+    location.hash = '#result/empty/999';
   });
 </script>
 </body></html>
@@ -254,19 +275,23 @@ def main():
 
         reason = g.run_one_cycle(url=target)
         events = session.evaluate('window.__events') or []
-        check('單次流程回報完成', '單次流程完成' in reason, repr(reason))
-        check('依序點了：サポーター OK → FULL → menu → 撤退 → 確認 OK',
-              events == ['supporter-ok', 'full', 'menu', 'withdraw', 'retreat-ok'],
+        check('單次流程回報完成（含 Next）',
+              reason == '單次流程完成：進場 → FULL AUTO → TURN 2 → 撤退 → Next',
+              repr(reason))
+        check('依序點了：サポーター OK → FULL → menu → 撤退 → 確認 OK → Next',
+              events == ['supporter-ok', 'full', 'menu', 'withdraw', 'retreat-ok',
+                         'retire-next'],
               repr(events))
-        check('撤退完成後 URL 仍是 #raid，但已切成 .prt-command-end.retire',
-              session.evaluate('location.hash') == '#raid/999' and
-              session.evaluate('document.getElementById("command-end").hidden === false'),
+        check('按一次撤退完成畫面的 Next（.prt-command-end.retire .btn-result）後到結果畫面',
+              session.evaluate('location.hash') == '#result/empty/999' and
+              session.evaluate('window.__retireNextCount === 1'),
               repr(session.evaluate('location.hash')))
-        check('完成後停留在撤退完成畫面（結果連結交給循環重試）',
+        check('完成後停在結果畫面（已離開撤退畫面，不再開舊的結果連結）',
               session.evaluate('window.__leftBattle === true && '
-                               'document.getElementById("battle").hidden === false && '
+                               'document.getElementById("battle").hidden === true && '
                                'document.getElementById("retreat-confirm").hidden === true && '
-                               'document.getElementById("command-end").hidden === false'))
+                               'document.getElementById("command-end").hidden === true && '
+                               'document.getElementById("result").hidden === false'))
         check('有等到 TURN 2 後才開 menu 撤退',
               bool(session.evaluate('window.__turn2At >= window.__fullAt && '
                                     'window.__withdrawAt >= window.__turn2At')))
@@ -275,6 +300,36 @@ def main():
         check('第一次 menu 點擊被動畫遮罩接走後會重試並成功',
               bool(session.evaluate('window.__menuClickCount >= 2 && '
                                     'window.__events.indexOf("menu") >= 0')))
+
+        # ---- 循環：Next 到結果畫面後，直接回 supporter 網址繼續下一輪 ----
+        session.evaluate('window.name = ""')
+        session.send('Page.navigate', {'url': page_url}, timeout=30)
+        for _ in range(100):
+            try:
+                if session.evaluate('window.__fixtureReady === true'):
+                    break
+            except Exception:
+                pass
+            time.sleep(0.1)
+        with mock.patch.object(
+                g, 'stop_requested',
+                side_effect=lambda: (session.evaluate('window.__events') or [])
+                .count('retire-next') >= 2):
+            reason_loop = g.run_one_cycle(url=target, loop=True)
+        events_loop = session.evaluate('window.__events') or []
+        expected_loop = ['supporter-ok', 'full', 'menu', 'withdraw', 'retreat-ok',
+                         'retire-next'] * 2
+        check('循環：每輪 Next 後都回到 supporter 網址再進下一輪（共兩輪）',
+              events_loop == expected_loop, repr(events_loop))
+        check('循環：兩輪各只按一次 Next，最後停在結果畫面',
+              bool(session.evaluate(
+                  'window.__retireNextCount === 2 && '
+                  'location.hash === "#result/empty/999" && '
+                  'document.getElementById("result").hidden === false')),
+              repr(session.evaluate('location.hash')))
+        check('循環：安全停止在第二輪完成後生效',
+              reason_loop == '單次流程完成：進場 → FULL AUTO → TURN 2 → 撤退 → Next',
+              repr(reason_loop))
     finally:
         if session is not None:
             try:

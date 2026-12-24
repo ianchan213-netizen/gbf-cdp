@@ -27,7 +27,7 @@
     cleanup: '開場清理未確認バトル', list: '救援依頼一覧', refresh: '更新列表',
     pick: '挑選候選卡', party: '編成／サポーター', battle: '戰鬥中',
     wait_ready: '等戰鬥可出招', result: '結算', unclaimed: '清理未確認バトル',
-    rest: '休息中', one_cycle: '單次／循環：FULL AUTO → TURN 2 → 撤退', paused: '已暫停',
+    rest: '休息中', one_cycle: '單次／循環：FULL AUTO → TURN 2 → 撤退 → Next', paused: '已暫停',
     stopping: '停止中', stopped: '已停止',
     error: '異常結束'
   };
@@ -888,8 +888,8 @@
             method: 'POST', body: { loop: !!loop, url: target.value }
           });
           setMsg('one-cycle-msg',
-            (loop ? '已開始循環：每輪 FULL AUTO 到 TURN 2 再撤退，按停止可結束。'
-                  : '已開始：進場 → FULL AUTO 到 TURN 2 → 撤退。')
+            (loop ? '已開始循環：每輪 FULL AUTO 到 TURN 2 → 撤退 → Next，再回目標網址繼續，按停止可結束。'
+                  : '已開始：進場 → FULL AUTO 到 TURN 2 → 撤退 → Next。')
             + '進度與結果請看階段和日誌。', 'ok');
           await refreshState();
         } catch (err) {

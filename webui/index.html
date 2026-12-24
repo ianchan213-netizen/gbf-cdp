@@ -75,7 +75,7 @@
     </div>
 
     <div class="card">
-      <h2>單次／循環流程（進場 → FULL AUTO 到 TURN 2 → 撤退）</h2>
+      <h2>單次／循環流程（進場 → FULL AUTO 到 TURN 2 → 撤退 → Next）</h2>
       <div class="field">
         <label for="one-cycle-url">目標網址</label>
         <input type="text" id="one-cycle-url" spellcheck="false" autocomplete="off"
@@ -92,10 +92,10 @@
       <p class="help">
         開啟上面的目標網址：
         確認サポーター畫面後按 OK → 等 FULL 可用 → 按 FULL AUTO → 等回合到 TURN 2 →
-        刷新頁面停 FULL AUTO → 右上角 menu → 撤退 → 確認。
-        <b>執行一輪</b>只做一次，撤退確認後結束；<b>循環執行</b>每輪撤退後會一直開結果連結
-        並嘗試進場，直到真的再次進 boss，才跑下一輪。
-        「安全停止」會做完目前這一輪再停，「立即停止」立刻中止。
+        刷新頁面停 FULL AUTO → 右上角 menu → 撤退 → 確認 → 撤退完成畫面的 Next（只按一次）。
+        <b>執行一輪</b>只做一次，按完 Next 停在結果畫面；<b>循環執行</b>每輪按完 Next
+        到結果畫面後，直接回目標 supporter 網址再進下一輪；進場未觸發才開結果連結重試。
+        「安全停止」會做完目前這一輪（含 Next）再停，「立即停止」立刻中止。
         任一畫面不確定就停止，目前正在戰鬥中時不會執行；固定用正式模式，不受下面「執行選項」影響。
       </p>
       <div class="msg" id="one-cycle-msg" role="status"></div>

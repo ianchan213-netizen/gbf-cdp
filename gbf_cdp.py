@@ -1098,12 +1098,30 @@ RETIRE_DONE_JS = """
 (() => {
   __HELPERS__
   // 實測 GBF 確認撤退後 URL 仍是 #raid/...，但戰鬥 DOM 會切到
-  // .prt-command-end.retire 並出現 .btn-result。這就代表撤退已完成，不需要
-  // 再點 .btn-result 或等 URL 變走；循環模式直接再用目標網址進下一輪。
+  // .prt-command-end.retire 並出現 .btn-result（畫面右側的「Next ▶」）。
+  // 這就代表撤退已完成；下一步由 _click_retire_next_and_wait_result() 按它一次。
   const box = document.querySelector('.prt-command-end.retire');
   if (!box || !__visible(box)) return false;
   const result = box.querySelector('.btn-result');
   return !!(result && __visible(result));
+})()
+""".strip()
+
+
+RETIRE_NEXT_POINT_JS = """
+(() => {
+  __HELPERS__
+  // 實測 2026-12-24：確認撤退後 .prt-command-end.retire 裡的 .btn-result 就是
+  // 畫面右側的「Next ▶」（按鈕本身沒有文字，不能用文字找）。只認撤退完成框
+  // 裡那一顆，而且中心點真的點得到；其他 .btn-result 或別處的 Next 圖示不碰。
+  const boxes = document.querySelectorAll('.prt-command-end.retire');
+  for (let i = 0; i < boxes.length; i++) {
+    const el = boxes[i].querySelector('.btn-result');
+    if (!el || !__interactable(el)) continue;
+    const r = el.getBoundingClientRect();
+    return {x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2)};
+  }
+  return null;
 })()
 """.strip()
 
@@ -1130,6 +1148,11 @@ def one_cycle_retired():
     except Exception as e:
         log('讀撤退完成狀態失敗（先不當作完成）', repr(e))
         return False
+
+
+def retire_next_point():
+    """撤退完成畫面的 Next（.prt-command-end.retire .btn-result）座標；不可點回 None。"""
+    return evaluate(_js(RETIRE_NEXT_POINT_JS))
 
 
 def reload(tag='reload'):
@@ -2384,7 +2407,11 @@ def _wait_left_battle(timeout=20.0):
 
 
 def _open_one_cycle_result_once(timeout=15.0):
-    """開啟一次指定的結果連結，為「重試直到真的再次進場」做準備。"""
+    """開啟一次指定的結果連結，為「重試直到真的再次進場」做準備。
+
+    只有循環模式中「回到 supporter 網址卻等不到進場」時才用它重設頁面；
+    每輪正常結束是透過撤退完成畫面的 Next 到結果畫面，不會走這裡。
+    """
     check_stop()
     log('單次流程：開啟結果連結 %s' % ONE_CYCLE_RESULT_URL)
     try:
@@ -2431,18 +2458,76 @@ def _open_one_cycle_result_once(timeout=15.0):
     return True
 
 
+def _click_retire_next_and_wait_result(timeout=20.0):
+    """在撤退完成畫面按一次 Next（.btn-result），再等 GBF 的結果畫面。
+
+    實測 2026-12-24：確認撤退後 URL 仍是 #raid/<id>，畫面切到
+    .prt-command-end.retire；右側的「Next ▶」就是那裡的 .btn-result（按鈕本身
+    沒有文字，不能用文字找）。按一次之後 URL 變成 #result/<同一個 raid id>（載入後
+    變成 #result/empty/<同一個 raid id>）。
+    只按這一顆、只按一次；等不到可點的 Next 或按了之後等不到結果畫面都回 None，
+    不補點、不改點別的東西。
+    """
+    check_stop()
+    st = battle_state() or {}
+    check_challenge(st)
+    url = st.get('url') or ''
+    if '#result' in url:                  # 已經在結果畫面（某些模式會自動過去）
+        log('單次流程：已在結果畫面（%s）-> 不補點 Next' % url[:100])
+        return url
+
+    deadline = time.time() + float(timeout)
+    point = None
+    while True:
+        check_stop()
+        point = retire_next_point()
+        if point:
+            break
+        if time.time() >= deadline:
+            log('！單次流程：撤退完成畫面等不到可點的 Next'
+                '（.prt-command-end.retire .btn-result）')
+            return None
+        sleep_i(rnd(0.15, 0.3))
+
+    if not click_viewport(int(point['x']), int(point['y']), jit=2,
+                          label='retire Next'):
+        log('！單次流程：撤退完成畫面的 Next 點不到 -> 停止（只按一次，不補點）')
+        return None
+    log('單次流程：已按下撤退完成畫面的 Next（只按一次），等結果畫面')
+
+    deadline = time.time() + float(timeout)
+    while True:
+        check_stop()
+        st = battle_state() or {}
+        check_challenge(st)
+        url = st.get('url') or ''
+        if '#result' in url:
+            sleep_i(rnd(0.5, 0.9))        # 讓結果頁把 DOM 畫完再交還呼叫端
+            return url
+        if time.time() >= deadline:
+            log('！單次流程：按下 Next 後等不到結果畫面（%s）-> 停止，不補點 Next'
+                % url[:100])
+            return None
+        sleep_i(rnd(0.15, 0.3))
+
+
 def _finish_one_cycle_after_retreat():
     log('單次流程：已確認撤退（%s）' % (page_url() or ''))
-    return '單次流程完成：進場 → FULL AUTO → TURN 2 → 撤退'
+    result_url = _click_retire_next_and_wait_result()
+    if not result_url:
+        return '單次流程中止：撤退完成後按不到 Next 或等不到結果畫面'
+    log('單次流程：已按 Next 到結果畫面（%s）' % result_url)
+    return '單次流程完成：進場 → FULL AUTO → TURN 2 → 撤退 → Next'
 
 
 def run_one_cycle(url=None, loop=False):
-    """單次（或循環）流程：開指定頁 → サポーター OK → FULL AUTO 到 TURN 2 → 撤退。
+    """單次（或循環）流程：開指定頁 → サポーター OK → FULL AUTO 到 TURN 2 → 撤退 → Next。
 
     每一步都以實際畫面文字／可點元素確認為前提；任何一步不確定就停手回傳中止原因，
     不盲目重點或按其他彈窗的 OK。中途按「立即停止」由 check_stop 立刻拋出；
-    「安全停止」會做完目前這一輪（到 TURN 2、撤退完）才結束。
-    loop=True 時一輪完成後自動重開下一輪，直到使用者停止或任一步中止。
+    「安全停止」會做完目前這一輪（到 TURN 2、撤退完、按完 Next）才結束。
+    loop=True 時一輪按完 Next 到結果畫面後，自動回到目標 supporter 網址繼續下一輪，
+    直到使用者停止或任一步中止。
     """
     target = url or ONE_CYCLE_URL
     if not one_cycle_url_parts(target):
@@ -2491,19 +2576,21 @@ def run_one_cycle(url=None, loop=False):
             if stop_requested():
                 log('收到安全停止：已做完 %d 輪，停止再進下一輪' % rounds)
                 return last_success
-            if not _open_one_cycle_result_once():
-                return '單次流程中止：無法開啟結果連結'
-            log('單次循環：已開結果連結，嘗試再次進場（第 %d 輪）' % (rounds + 1))
+            # 上一輪已經按 Next 到 GBF 的結果畫面（#result/empty/<raid id>），
+            # 直接回到目標 supporter 網址繼續；不用再自己開舊的結果連結。
+            log('單次循環：第 %d 輪開始（回到 %s）' % (rounds + 1, target))
             result = _run_one_cycle_round(target)
         if result.startswith('單次流程完成'):
             rounds += 1
             last_success = result
-            log('單次流程：第 %d 輪完成（進場 → FULL AUTO → TURN 2 → 撤退）' % rounds)
+            log('單次流程：第 %d 輪完成（進場 → FULL AUTO → TURN 2 → 撤退 → Next）' % rounds)
             if not loop:
                 return result
             continue
         if rounds > 0 and result in entry_failures:
             log('單次流程：進場尚未觸發（%s）-> 再開結果連結重試' % result)
+            if not _open_one_cycle_result_once():
+                return '單次流程中止：無法開啟結果連結'
             continue
         return result
 

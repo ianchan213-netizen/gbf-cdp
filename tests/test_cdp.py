@@ -909,6 +909,10 @@ class OneCycleTests(unittest.TestCase):
             order.append('確認OK')
             return True
 
+        def next_result(timeout=20.0):
+            order.append('NEXT')
+            return 'https://game.granbluefantasy.jp/#result/empty/1'
+
         p = self._safe_page_patches(
             cdp_call=mock.patch.object(g, 'cdp_call', side_effect=nav),
             _wait_one_cycle_supporter=mock.patch.object(
@@ -929,6 +933,8 @@ class OneCycleTests(unittest.TestCase):
                 g, '_wait_retreat_confirm_or_left',
                 return_value=('confirm', {'x': 10, 'y': 20})),
             _wait_left_battle=mock.patch.object(g, '_wait_left_battle', return_value=True),
+            _click_retire_next_and_wait_result=mock.patch.object(
+                g, '_click_retire_next_and_wait_result', side_effect=next_result),
             click_viewport=mock.patch.object(g, 'click_viewport', side_effect=confirm),
         )
         started = []
@@ -940,6 +946,7 @@ class OneCycleTests(unittest.TestCase):
                      '_wait_one_cycle_turn2', '_reload_one_cycle_turn2',
                      '_open_raid_menu_and_click_retreat',
                      '_wait_retreat_confirm_or_left', '_wait_left_battle',
+                     '_click_retire_next_and_wait_result',
                      'click_viewport'):
             started_mocks[name] = p[name].start()
             started.append(p[name])
@@ -950,10 +957,82 @@ class OneCycleTests(unittest.TestCase):
                 patcher.stop()
 
         self.assertEqual(order, ['nav:about:blank', 'nav:' + g.ONE_CYCLE_URL,
-                                 'OK', 'FULL', 'TURN2', 'RELOAD2', '撤退', '確認OK'])
+                                 'OK', 'FULL', 'TURN2', 'RELOAD2', '撤退', '確認OK',
+                                 'NEXT'])
         started_mocks['click_viewport'].assert_called_once_with(
             10, 20, jit=2, label='retreat confirm OK')
-        self.assertIn('單次流程完成', reason)
+        started_mocks['_click_retire_next_and_wait_result'].assert_called_once_with()
+        self.assertEqual(reason, '單次流程完成：進場 → FULL AUTO → TURN 2 → 撤退 → Next')
+
+    def test_retire_next_js_only_targets_the_result_button_inside_retire_box(self):
+        self.assertIn("querySelectorAll('.prt-command-end.retire')",
+                      g.RETIRE_NEXT_POINT_JS)
+        self.assertIn("querySelector('.btn-result')", g.RETIRE_NEXT_POINT_JS)
+        self.assertIn('__interactable(el)', g.RETIRE_NEXT_POINT_JS)
+        self.assertNotIn('document.querySelectorAll(\'.btn-result\')',
+                         g.RETIRE_NEXT_POINT_JS)
+        self.assertIn('.prt-command-end.retire', g.RETIRE_DONE_JS)
+
+    def test_retire_next_clicks_once_and_waits_for_result_page(self):
+        points = iter([None, {'x': 100, 'y': 200}])
+        states = [
+            {'url': 'https://game.granbluefantasy.jp/#raid/1'},
+            {'url': 'https://game.granbluefantasy.jp/#raid/1'},
+            {'url': 'https://game.granbluefantasy.jp/#result/empty/1'},
+        ]
+        with mock.patch.object(g, 'battle_state', side_effect=states), \
+             mock.patch.object(g, 'check_challenge'), \
+             mock.patch.object(g, 'retire_next_point', side_effect=lambda: next(points)), \
+             mock.patch.object(g, 'click_viewport', return_value=True) as click, \
+             mock.patch.object(g, 'check_stop'), \
+             mock.patch.object(g, 'sleep_i', return_value=True), \
+             mock.patch.object(g, 'log'):
+            url = g._click_retire_next_and_wait_result(timeout=5.0)
+        self.assertEqual(url, 'https://game.granbluefantasy.jp/#result/empty/1')
+        click.assert_called_once_with(100, 200, jit=2, label='retire Next')
+
+    def test_retire_next_timeout_without_button_never_opens_menu_or_result(self):
+        with mock.patch.object(g, 'battle_state', return_value={
+                'url': 'https://game.granbluefantasy.jp/#raid/1'}), \
+             mock.patch.object(g, 'check_challenge'), \
+             mock.patch.object(g, 'retire_next_point', return_value=None), \
+             mock.patch.object(g, 'click_viewport') as click, \
+             mock.patch.object(g, 'check_stop'), \
+             mock.patch.object(g, 'log'):
+            self.assertIsNone(g._click_retire_next_and_wait_result(timeout=0.0))
+        click.assert_not_called()
+
+    def test_retire_next_is_not_clicked_twice_when_result_page_never_appears(self):
+        with mock.patch.object(g, 'battle_state', return_value={
+                'url': 'https://game.granbluefantasy.jp/#raid/1'}), \
+             mock.patch.object(g, 'check_challenge'), \
+             mock.patch.object(g, 'retire_next_point',
+                               return_value={'x': 3, 'y': 4}), \
+             mock.patch.object(g, 'click_viewport', return_value=True) as click, \
+             mock.patch.object(g, 'check_stop'), \
+             mock.patch.object(g, 'sleep_i', return_value=True), \
+             mock.patch.object(g, 'log', return_value=None):
+            self.assertIsNone(g._click_retire_next_and_wait_result(timeout=0.0))
+        click.assert_called_once_with(3, 4, jit=2, label='retire Next')
+
+    def test_retire_next_skips_click_when_already_on_result_page(self):
+        url = 'https://game.granbluefantasy.jp/#result/empty/1'
+        with mock.patch.object(g, 'battle_state', return_value={'url': url}), \
+             mock.patch.object(g, 'check_challenge'), \
+             mock.patch.object(g, 'retire_next_point') as point, \
+             mock.patch.object(g, 'click_viewport') as click, \
+             mock.patch.object(g, 'log'):
+            self.assertEqual(g._click_retire_next_and_wait_result(timeout=0.0), url)
+        point.assert_not_called()
+        click.assert_not_called()
+
+    def test_retire_next_failure_aborts_the_round_without_success(self):
+        with mock.patch.object(g, 'page_url', return_value='https://game.granbluefantasy.jp/#raid/1'), \
+             mock.patch.object(g, '_click_retire_next_and_wait_result', return_value=None), \
+             mock.patch.object(g, 'log'):
+            reason = g._finish_one_cycle_after_retreat()
+        self.assertTrue(reason.startswith('單次流程中止'))
+        self.assertIn('Next', reason)
 
     def test_no_clicks_when_supporter_screen_never_appears(self):
         p = self._safe_page_patches(
@@ -1167,7 +1246,8 @@ class OneCycleTests(unittest.TestCase):
              mock.patch.object(g, 'log'):
             reason = g.run_one_cycle(loop=True)
         self.assertEqual(run_round.call_count, 2)
-        self.assertEqual(open_result.call_count, 1)
+        # 每一輪已由 Next 到結果畫面；成功的輪與輪之間不再自己開舊的結果連結。
+        open_result.assert_not_called()
         self.assertEqual(rounds['n'], 2)
         self.assertIn('單次流程完成', reason)
 
@@ -1193,7 +1273,8 @@ class OneCycleTests(unittest.TestCase):
              mock.patch.object(g, 'log'):
             reason = g.run_one_cycle(loop=True)
         self.assertEqual(run_round.call_count, 3)
-        self.assertEqual(open_result.call_count, 2)
+        # 只有「進場尚未觸發」那一次需要開結果連結重設，之後才重試。
+        self.assertEqual(open_result.call_count, 1)
         self.assertEqual(calls['done'], 2)
         self.assertIn('單次流程完成', reason)
 

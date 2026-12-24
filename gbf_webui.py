@@ -538,7 +538,7 @@ class Handler(BaseHTTPRequestHandler):
         if not ok:
             self._error(409, error)
             return
-        RT.emit('控制台：收到%s指令（進場 → FULL AUTO 到 TURN 2 → 撤退）'
+        RT.emit('控制台：收到%s指令（進場 → FULL AUTO 到 TURN 2 → 撤退 → Next）'
                 % ('循環流程' if loop else '單次流程'))
         self._json({'ok': True, 'loop': loop, 'url': target_url, 'started_at': time.time()})
 

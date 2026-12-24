@@ -356,7 +356,8 @@ data: {"now":1735031234.56}
 ### `POST /api/one_cycle`
 
 一鍵執行單次或循環流程：開目標網址（預設 `#quest/supporter/104061/3`）→ 確認サポーター OK →
-FULL AUTO 到 TURN ≥ 2 → 右上 menu → 撤退 → 確認已離開戰鬥。body 可省略或傳 `loop`：
+FULL AUTO 到 TURN ≥ 2 → 右上 menu → 撤退 → 確認撤退完成 → 按一次撤退完成畫面的 Next
+（`.prt-command-end.retire .btn-result`）→ 到結果畫面。body 可省略或傳 `loop`：
 
 ```json
 {
@@ -371,8 +372,9 @@ FULL AUTO 到 TURN ≥ 2 → 右上 menu → 撤退 → 確認已離開戰鬥。
 
 這個端點固定使用 `one_cycle=true`、`no_cleanup=true`、`dry=false`，並把 `loop` 原樣
 記到 `one_cycle_loop`、把驗證後（去尾斜線、只留指定 fragment）的網址記到 `one_cycle_url`；
-不沿用一般 `/api/start` 的控制頁選項，與正常刷本共用同一個執行鎖。循環模式在每輪撤退
-完成後重開下一輪；`stop` 的 `safe` 會做完目前這一輪才停，`now` 會立刻中止。サポーター OK
+不沿用一般 `/api/start` 的控制頁選項，與正常刷本共用同一個執行鎖。循環模式在每輪按完
+Next 到結果畫面後，直接回目標 supporter 網址重開下一輪（進場未觸發才開結果連結重試）；
+`stop` 的 `safe` 會做完目前這一輪（含 Next）才停，`now` 會立刻中止。サポーター OK
 的 selector 會用網址裡的 quest id／type id 推導；任何一步畫面不確定就中止整個流程並回報
 原因，不會盲目按 OK。詳細流程見 README「單次／循環流程」。
 

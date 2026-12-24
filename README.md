@@ -140,7 +140,7 @@ python gbf_webui.py
 控制台會還原；按「開始」或單次／循環按鈕時也會再存一次。這個記憶只屬於同一個瀏覽器
 與同一個控制台網址（含 port）；換 port、換瀏覽器或清除站點資料就不會沿用。
 
-### 單次／循環流程（一鍵：進場 → FULL AUTO 到 TURN 2 → 撤退）
+### 單次／循環流程（一鍵：進場 → FULL AUTO 到 TURN 2 → 撤退 → Next）
 
 控制頁「單次／循環流程」卡片有 **「執行一輪」** 與 **「循環執行」** 兩個按鈕，上方
 「目標網址」預設帶入 `https://game.granbluefantasy.jp/#quest/supporter/104061/3`，可自行
@@ -160,15 +160,20 @@ python gbf_webui.py
    彈窗內的 `.btn-usual-ok`；其他彈窗一律不按
 7. 實測確認撤退後 URL 仍是 `#raid/...`，但戰鬥 DOM 會切成
    `.prt-command-end.retire`（有 `.btn-result`）；看到這個就當撤退完成，不用等 URL 變走
-8. 循環模式：先直接打開一次 `https://game.granbluefantasy.jp/#result/empty/2093624658`，
-   再用目標網址嘗試進場；如果等不到サポーター、找不到 OK 或等不到 FULL 可用的戰鬥畫面
-   （即進場尚未觸發），就再開一次結果連結重試，**一直重複到真的再次進 boss 為止**。
-   次數不固定，按「安全停止／立即停止」可中止重試。
+8. 等 `.prt-command-end.retire .btn-result` 真的可點 —— 實測它就是畫面右側的
+   「**Next ▶**」（按鈕本身沒有文字，不能用文字找）—— **按一次**，再等 URL 變成 GBF 的
+   結果畫面 `#result/...`（實測立即是 `#result/<raid id>`，載入後變成
+   `#result/empty/<raid id>`）。只按這一顆、只按一次；等不到可點的 Next，或按了之後
+   等不到結果畫面，都中止，不補點也不改點別的東西
+9. 循環模式：按完 Next 到結果畫面後，**直接回到同一個目標 supporter 網址**（第 1 步）
+   繼續下一輪。若回到目標網址後等不到サポーター、找不到 OK 或等不到 FULL 可用的
+   戰鬥畫面（即進場尚未觸發），才開啟 `https://game.granbluefantasy.jp/#result/empty/2093624658`
+   重設後重試，**一直重複到真的再次進 boss 為止**。次數不固定，按「安全停止／立即停止」可中止重試。
 
-「執行一輪」只做一次，撤退確認後停在撤退完成畫面；「循環執行」每輪撤退後會照上面的
-方式重試進場，成功進到戰鬥才跑下一輪。
-循環中按 **「安全停止」** 會等目前這一輪走到 TURN 2、撤退完才停；按 **「立即停止」**
-則立刻中止等待。任何一輪出現不確定的畫面就停止整個循環，不會盲目進下一輪。
+「執行一輪」只做一次，按完 Next 停在結果畫面（不再開舊結果連結）；「循環執行」每輪
+按完 Next 到結果畫面後，直接回目標 supporter 網址進下一輪，成功進到戰鬥才跑下一輪。
+循環中按 **「安全停止」** 會等目前這一輪走到 TURN 2、撤退完、按完 Next 才停；按
+**「立即停止」** 則立刻中止等待。任何一輪出現不確定的畫面就停止整個循環，不會盲目進下一輪。
 
 安全限制：
 
@@ -176,9 +181,9 @@ python gbf_webui.py
   戰鬥／結算、有彈窗、不是 GBF 分頁或 probe 讀取失敗都會拒絕，避免把正在打的戰鬥
   導航掉，也不把「讀不到」當成「不在戰鬥」
 - 畫面上任何一步不確定就停手：等不到サポーター、找不到目標關卡的 OK、等不到 FULL、
-  等不到 TURN 2、找不到可點的撤退、等不到真正的撤退確認彈窗或出現其他彈窗，都不會盲目補點，
-  也不會用座標 fallback 或通用 OK 去猜；menu 被動畫遮罩（`active-mask`）擋住時只會在
-  按鈕再次可點時重試
+  等不到 TURN 2、找不到可點的撤退、等不到真正的撤退確認彈窗、等不到撤退完成畫面的
+  Next 或按下 Next 後等不到結果畫面，或出現其他彈窗，都不會盲目補點，也不會用座標
+  fallback 或通用 OK 去猜；menu 被動畫遮罩（`active-mask`）擋住時只會在按鈕再次可點時重試
 - 不執行開場清未確認、不進入正常刷本迴圈，也不沿用控制頁的 `dry run` 等選項
 - 「立即停止」會立刻中止等待；「安全停止」會讓這個短流程做完目前這一輪，避免停在戰鬥中
 - 這個按鈕會實際進場並撤退（可能消耗 AP、放棄該場獎勵），由使用者自己按
@@ -280,8 +285,9 @@ CDP 版：
 | 戰鬥 menu | `.btn-raid-menu.menu`（頁面有重疊同 class 節點，逐一找可點的那個） |
 | menu 撤退 | `.pop-raid-menu .btn-withdrow.btn-red-m`（2026-12-24 live DOM） |
 | 撤退確認 | `.pop-usual.pop-result-withdraw`（文字是「撤退確認」「撤退した場合、…」）＋ `.btn-usual-ok` |
-| 撤退完成 | URL 仍是 `#raid/...`，但已切到 `.prt-command-end.retire` ＋ `.btn-result` |
-| 重置用結果連結 | `https://game.granbluefantasy.jp/#result/empty/2093624658`（循環每輪先開一次；進場未觸發就再開重試） |
+| 撤退完成 | URL 仍是 `#raid/...`，但已切到 `.prt-command-end.retire` |
+| 撤退完成畫面的 Next | `.prt-command-end.retire .btn-result`（120×94，沒有文字；2026-12-24 live：中心 (484,392)）。按一次 → `#result/<raid id>` → `#result/empty/<raid id>`（「このバトルで獲得できる報酬はありません。」） |
+| 進場未觸發時的重試結果連結 | `https://game.granbluefantasy.jp/#result/empty/2093624658`（只有循環中「回到 supporter 網址卻沒進場」才開來重設重試） |
 | FULL AUTO 遮罩 | 行動動畫時 `active-mask` 會蓋住 menu；此時 `elementFromPoint` 不是 menu，必須等可點再重試 |
 | 圖像按鈕（沒有文字） | `[data-buton-name="救援依頼一覧へ"]`（遊戲自己的拼法，`buton`） |
 | full-auto 出招 | 實測約 **15 秒**（不是 5 秒） |
@@ -570,23 +576,23 @@ full-auto 的自動召喚／技能有時動畫很長。偵測到 cut-in 就會 `
 | `GBF自動刷本CDP.bat` | 入口（命令列版） |
 | `GBF控制台.bat` | 入口（控制台版，會自動開瀏覽器） |
 | `config.json` | 你改過的設定（不納入 git） |
-| `tests/test_cdp.py` | 109 個離線測試（假 WebSocket server，不需要 Chrome 和遊戲；含 10 個「全新使用者」） |
+| `tests/test_cdp.py` | 115 個離線測試（假 WebSocket server，不需要 Chrome 和遊戲；含 10 個「全新使用者」） |
 | `tests/test_webui.py` | 51 個控制台離線測試（真的起一個 localhost 伺服器來打） |
 | `tests/live_selftest.py` | 真實 Chrome 整合測試（headless／`--headed` 離屏） |
 | `tests/live_probe.py` | 真實 Chrome 驗證 `PROBE_JS` 的語法與行為（本機沒有 node，只能這樣驗） |
 | `tests/live_webui.py` | 真實 Chrome 驗證控制台（headless、走真的 REST／SSE／前端渲染） |
-| `tests/live_one_cycle.py` | 真實 Chrome + 假 GBF 頁面跑完整「進場→FULL→撤退」點擊流程 |
+| `tests/live_one_cycle.py` | 真實 Chrome + 假 GBF 頁面跑完整「進場→FULL→撤退→Next」單次與兩輪循環點擊流程 |
 
 ## 測試
 
 ```bat
-python -m unittest discover -s tests -v    :: 離線，160 項（109 + 51）
+python -m unittest discover -s tests -v    :: 離線，166 項（115 + 51）
 python tests/live_selftest.py              :: 真 Chrome，headless（26 項）
 python tests/live_selftest.py --headed     :: 真 Chrome，真窗（放到螢幕外）
 python tests/live_probe.py                 :: 真 Chrome，驗 PROBE_JS、R1 誘餌與救援設定切換（38 項）
 python tests/live_webui.py                 :: 真 Chrome，驗控制台、救援設定、單次／循環按鈕、可改網址與選項記憶（51 項）
 python tests/live_webui.py --shots         :: 同上，額外把四個分頁截圖存到 temp
-python tests/live_one_cycle.py             :: 真 Chrome，用本地假頁面跑完整單次流程（含 TURN 2 reload 與確認彈窗，12 項）
+python tests/live_one_cycle.py             :: 真 Chrome，用本地假頁面跑完整單次＋兩輪循環流程（含 TURN 2 reload、確認彈窗與 Next，15 項）
 ```
 
 `live_webui` 實測 **51/51** 全過，包括：頁面載入且**沒有任何 JS 例外或 console error**、
@@ -601,13 +607,14 @@ SSE 顯示已連線、後端 `RT.emit()` 的日誌即時出現在日誌頁、後
 `POST /api/one_cycle`，分別送出 `loop=false`／`loop=true` 與自訂目標網址
 （不把控制頁的持久化選項混進去）；重新整理後自訂網址也會還原。
 
-`live_one_cycle` 實測 **12/12** 全過：用真 headless Chrome 和 CDP 滑鼠事件，在本地假
+`live_one_cycle` 實測 **15/15** 全過：用真 headless Chrome 和 CDP 滑鼠事件，在本地假
 GBF 頁面依序點擊サポーター OK → FULL → 等畫面轉到 TURN 2 → reload 停 FULL AUTO →
-右上 menu → 撤退 → 確認 OK，並確認最後認得 `.prt-command-end.retire`、狀態有跨 reload
-保存；也確認第一次 menu 點擊被遮罩接走後會重試、真正的 `.pop-result-withdraw` 確認
+右上 menu → 撤退 → 確認 OK → 撤退完成畫面的 Next（`.prt-command-end.retire .btn-result`）
+一次，到了結果畫面後，循環模式會直接回 supporter 網址再跑一輪（共兩輪，每輪 Next 各按
+一次）；也確認狀態有跨 reload 保存、第一次 menu 點擊被遮罩接走後會重試、真正的 `.pop-result-withdraw` 確認
 彈窗才按 OK、普通彈窗的 OK 不會被當成撤退確認、有重疊 menu 節點時仍找到真正可點的
-那個，以及 popup 外層 `pointer-events:none` 不影響子按鈕。循環模式的「開結果連結 →
-嘗試進場，未觸發就重試」由離線 `OneCycleTests` 覆蓋。
+那個，以及 popup 外層 `pointer-events:none` 不影響子按鈕。「進場未觸發才開結果連結
+重試」則由離線 `OneCycleTests` 覆蓋。
 
 `live_selftest` 實測 **26/26** 全過，包括：CDP 送出的滑鼠事件是 `isTrusted: true`、
 截圖大小 == viewport 大小、`list_cards()` 解析出名稱／HP／人數、非前景時畫面照常更新。
