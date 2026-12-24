@@ -16,6 +16,7 @@ import http.client
 import json
 import os
 import shutil
+import socket
 import sys
 import tempfile
 import threading
@@ -109,6 +110,30 @@ class BaseCase(unittest.TestCase):
         gbf_runtime.RT.set_paused(False)
         gbf_runtime.RT.end_rest()
         gbf_runtime.RT.session_finish('測試結束', phase='idle')
+
+
+# ===================== 控制台 port 不可與另一個 console 共用 =====================
+class ConsolePortTests(unittest.TestCase):
+    def _hold_port_with_reuseaddr(self):
+        """模擬另一個 console（或任何帶 SO_REUSEADDR 的 listener）佔住一個 port。"""
+        held = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        held.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        held.bind(('127.0.0.1', 0))
+        held.listen(1)
+        self.addCleanup(held.close)
+        return held.getsockname()[1]
+
+    def test_pick_port_skips_a_port_held_by_another_console(self):
+        port = self._hold_port_with_reuseaddr()
+        picked = gbf_webui.pick_port(port, tries=20)
+        self.assertNotEqual(picked, port)
+        self.assertGreater(picked, port)
+
+    def test_console_server_refuses_a_port_already_in_use(self):
+        port = self._hold_port_with_reuseaddr()
+        with self.assertRaises(OSError):
+            srv = gbf_webui.ConsoleHTTPServer(('127.0.0.1', port), gbf_webui.Handler)
+            srv.server_close()
 
 
 # ===================== 存取控制 =====================

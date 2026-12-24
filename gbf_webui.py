@@ -590,18 +590,31 @@ _ROUTES = {
 
 
 # ===================== 啟動 =====================
+class ConsoleHTTPServer(ThreadingHTTPServer):
+    """控制台用的 HTTP server：同一個 port 只准一個 console 綁。
+
+    Windows 的 SO_REUSEADDR 語意和 Unix 不同：兩個 process 都設了它，就可以
+    一起 bind、listen 同一個 port。兩個 console 的 token 不同，瀏覽器的請求
+    被送進另一台時就會看到 401。所以這裡明關 reuse，讓第二個 console 真的
+    bind 失敗，pick_port() 才會往下找下一個 port。
+    """
+
+    allow_reuse_address = False
+    allow_reuse_port = False
+
+
 def pick_port(want, host='127.0.0.1', tries=20):
     """想要的 port 被占用就往下找一個（回傳第一個真的能 bind 的）。"""
     for offset in range(tries):
         port = want + offset
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
-            probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             probe.bind((host, port))
-            probe.close()
             return port
         except OSError:
             continue
+        finally:
+            probe.close()
     raise SystemExit('port %d ~ %d 都被占用了，請用 --port 換一組' % (want, want + tries - 1))
 
 
@@ -611,7 +624,7 @@ def serve(port=None, token=None, open_browser=True, verbose=False, config=None):
     host = '127.0.0.1'
     port = pick_port(int(port or DEFAULT_PORT), host)
 
-    httpd = ThreadingHTTPServer((host, port), Handler)
+    httpd = ConsoleHTTPServer((host, port), Handler)
     httpd.daemon_threads = True
     httpd.token = token
     httpd.verbose = verbose

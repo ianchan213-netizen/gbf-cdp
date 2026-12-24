@@ -206,6 +206,11 @@ python gbf_webui.py --config D:\gbf-config.json
 python gbf_webui.py --verbose          :: 印出每個 HTTP 請求
 ```
 
+> 一個 port 只會給一個控制台綁。已經有控制台在跑時，再開第二個會自動往下找
+> （例如 8760 → 8761），不會兩台一起綁同一個 port。舊版在 Windows 上因為
+> `SO_REUSEADDR` 允許兩個 console 共用同一個 port，瀏覽器可能被送到 token 不同的
+> 那一台而看到 401；現在已改成每個 port 只准一個 console 綁。
+
 > 控制台不會替你決定要不要開 Chrome：按「開始」之後走的是與命令列版**完全相同**的
 > `gbf_cdp.run_session()`，參數也一一對應。
 
@@ -577,7 +582,7 @@ full-auto 的自動召喚／技能有時動畫很長。偵測到 cut-in 就會 `
 | `GBF控制台.bat` | 入口（控制台版，會自動開瀏覽器） |
 | `config.json` | 你改過的設定（不納入 git） |
 | `tests/test_cdp.py` | 115 個離線測試（假 WebSocket server，不需要 Chrome 和遊戲；含 10 個「全新使用者」） |
-| `tests/test_webui.py` | 51 個控制台離線測試（真的起一個 localhost 伺服器來打） |
+| `tests/test_webui.py` | 53 個控制台離線測試（真的起一個 localhost 伺服器來打） |
 | `tests/live_selftest.py` | 真實 Chrome 整合測試（headless／`--headed` 離屏） |
 | `tests/live_probe.py` | 真實 Chrome 驗證 `PROBE_JS` 的語法與行為（本機沒有 node，只能這樣驗） |
 | `tests/live_webui.py` | 真實 Chrome 驗證控制台（headless、走真的 REST／SSE／前端渲染） |
@@ -586,7 +591,7 @@ full-auto 的自動召喚／技能有時動畫很長。偵測到 cut-in 就會 `
 ## 測試
 
 ```bat
-python -m unittest discover -s tests -v    :: 離線，166 項（115 + 51）
+python -m unittest discover -s tests -v    :: 離線，168 項（115 + 53）
 python tests/live_selftest.py              :: 真 Chrome，headless（26 項）
 python tests/live_selftest.py --headed     :: 真 Chrome，真窗（放到螢幕外）
 python tests/live_probe.py                 :: 真 Chrome，驗 PROBE_JS、R1 誘餌與救援設定切換（38 項）
