@@ -10,3 +10,5 @@ captcha_stop.json
 stop_*.png
 stop_*.json
 chrome-profile/
+config.json
+gbf_cdp.log.*

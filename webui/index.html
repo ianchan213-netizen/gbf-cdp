@@ -1,0 +1,297 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<meta name="robots" content="noindex, nofollow">
+<title>GBF 控制台</title>
+<!-- 靜態資源走 /static/*（後端契約：這個前綴不需要 token）。
+     本檔案只有靜態骨架；所有動態文字一律由 app.js 以 textContent 填入。 -->
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+
+<noscript>
+  <div class="gate gate-warn">這個控制台需要 JavaScript 才能運作，請開啟 JavaScript 後重新整理。</div>
+</noscript>
+
+<header id="topbar">
+  <div class="tb-left">
+    <svg class="logo" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
+      <circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="2"></circle>
+      <path d="M12 2.5v3.2M12 18.3v3.2M2.5 12h3.2M18.3 12h3.2" stroke="currentColor" stroke-width="2" stroke-linecap="round"></path>
+    </svg>
+    <div class="brand">
+      <span class="brand-name">GBF 控制台</span>
+      <span class="brand-sub" id="tb-server">本機 Web UI</span>
+    </div>
+  </div>
+
+  <div class="tb-mid">
+    <span class="light light-idle" id="tb-light" title="本次執行狀態"></span>
+    <span class="pill" id="tb-phase">閒置</span>
+    <span class="muted" id="tb-elapsed"></span>
+  </div>
+
+  <div class="tb-right">
+    <span class="light light-conn blink" id="tb-conn" title="與後端的連線狀態"></span>
+    <span class="conn-text muted" id="tb-conn-text">連線中…</span>
+    <span class="muted sep" id="tb-uptime"></span>
+  </div>
+</header>
+
+<main>
+
+  <!-- token 遺失／被拒時的提示（不占用固定狀態列） -->
+  <div class="gate gate-warn" id="gate" hidden>
+    <span class="gate-icon" aria-hidden="true">⚠</span>
+    <span id="gate-text"></span>
+  </div>
+
+  <nav class="tabs" id="tabs" role="tablist" aria-label="頁面切換">
+    <button class="tab" type="button" role="tab" data-tab="control" aria-selected="true">控制</button>
+    <button class="tab" type="button" role="tab" data-tab="log" aria-selected="false">日誌</button>
+    <button class="tab" type="button" role="tab" data-tab="config" aria-selected="false">設定</button>
+    <button class="tab" type="button" role="tab" data-tab="help" aria-selected="false">說明</button>
+  </nav>
+
+  <!-- ==================== 控制 ==================== -->
+  <section class="panel" id="panel-control" role="tabpanel" aria-label="控制">
+
+    <div class="card">
+      <h2>執行控制</h2>
+      <div class="actions">
+        <button class="btn primary" type="button" id="btn-start">開始</button>
+        <button class="btn warn" type="button" id="btn-stop-safe" title="等這一輪做完再收尾">安全停止</button>
+        <button class="btn danger" type="button" id="btn-stop-now" title="立刻中斷目前的等待（仍會走完整 shutdown）">立即停止</button>
+        <button class="btn" type="button" id="btn-pause">暫停</button>
+      </div>
+      <p class="help">
+        執行中按「開始」會被後端拒絕（409）。「安全停止」會等這一輪跑完；要立刻打斷等待請用「立即停止」。
+        已送出停止後會顯示「停止中…」，此時只有「立即停止」仍可按。
+      </p>
+      <div class="msg" id="control-msg" role="status"></div>
+    </div>
+
+    <div class="card">
+      <h2>執行選項（送出 <code>POST /api/start</code>）</h2>
+      <form id="start-form" autocomplete="off">
+        <div class="fields">
+          <div class="field">
+            <label class="check" for="opt-dry"><input type="checkbox" id="opt-dry"> <span>模擬執行（dry run）</span></label>
+            <p class="help">只讀畫面、不送任何輸入，用來校準與檢查。</p>
+          </div>
+          <div class="field">
+            <label class="check" for="opt-skip-cutin"><input type="checkbox" id="opt-skip-cutin" checked> <span>長動畫跳過</span></label>
+            <p class="help">偵測到 cut-in 就 reload，並在 reload 後補按一次 FULL。</p>
+          </div>
+          <div class="field">
+            <label class="check" for="opt-no-cleanup"><input type="checkbox" id="opt-no-cleanup"> <span>開場不清未確認バトル</span></label>
+            <p class="help">略過開場的未確認バトル清理（未確認 5 件以上會無法參戰，平常不要勾）。</p>
+          </div>
+          <div class="field">
+            <label class="check" for="opt-keep-chrome"><input type="checkbox" id="opt-keep-chrome"> <span>結束時保留 debug Chrome</span></label>
+            <p class="help">不關閉本次啟動的 Chrome（不勾的話只有「本次啟動的」會被收掉）。</p>
+          </div>
+          <div class="field">
+            <label class="check" for="opt-notify"><input type="checkbox" id="opt-notify"> <span>安全停止時跳 MessageBox</span></label>
+            <p class="help">除了音效與 console 之外，額外跳一個 Windows 訊息框。</p>
+          </div>
+          <div class="field">
+            <label for="opt-max-battles">最多場數</label>
+            <input type="number" id="opt-max-battles" min="0" step="1" value="0">
+            <p class="help">0 = 不限；做有界測試時填 1 之類，會走完整收尾流程。</p>
+          </div>
+          <div class="field">
+            <label for="opt-port">debug port</label>
+            <input type="number" id="opt-port" min="1" max="65535" step="1" placeholder="自動／沿用 .debug_port">
+            <p class="help">留空 = 自動挑一個（或沿用上次的 .debug_port）；填了就沿用那個 Chrome。</p>
+          </div>
+        </div>
+      </form>
+    </div>
+
+    <div class="card">
+      <h2>狀態</h2>
+      <div class="stat-grid">
+        <div class="stat">
+          <span class="stat-k">階段</span>
+          <span class="stat-v"><span class="light light-idle" id="st-light"></span><span id="st-phase">閒置</span> <span class="muted" id="st-phase-elapsed"></span></span>
+        </div>
+        <div class="stat">
+          <span class="stat-k">執行狀態</span>
+          <span class="stat-v" id="st-run-state">—</span>
+        </div>
+        <div class="stat">
+          <span class="stat-k">已打場數／上限</span>
+          <span class="stat-v mono" id="st-battles">—</span>
+        </div>
+        <div class="stat">
+          <span class="stat-k">目前回合</span>
+          <span class="stat-v mono" id="st-turn">—</span>
+        </div>
+        <div class="stat">
+          <span class="stat-k">目前候選卡</span>
+          <span class="stat-v" id="st-candidate">—</span>
+        </div>
+        <div class="stat">
+          <span class="stat-k">本場掃描卡片</span>
+          <span class="stat-v mono" id="st-cards-seen">—</span>
+        </div>
+        <div class="stat">
+          <span class="stat-k">上一場輪詢／innerText</span>
+          <span class="stat-v mono" id="st-polls">—</span>
+        </div>
+        <div class="stat">
+          <span class="stat-k">上一場長動畫跳過</span>
+          <span class="stat-v mono" id="st-anim-skips">—</span>
+        </div>
+        <div class="stat">
+          <span class="stat-k">休息倒數</span>
+          <span class="stat-v mono" id="st-rest">—</span>
+        </div>
+        <div class="stat">
+          <span class="stat-k">連續異常／離開 GBF 分頁</span>
+          <span class="stat-v mono" id="st-streak">—</span>
+        </div>
+        <div class="stat wide">
+          <span class="stat-k">最近動作</span>
+          <span class="stat-v" id="st-last-action">—</span>
+        </div>
+        <div class="stat wide">
+          <span class="stat-k">最近錯誤</span>
+          <span class="stat-v" id="st-last-error">—</span>
+        </div>
+        <div class="stat wide">
+          <span class="stat-k">執行時間</span>
+          <span class="stat-v" id="st-run-elapsed">—</span>
+        </div>
+        <div class="stat wide">
+          <span class="stat-k">本次執行的選項</span>
+          <span class="stat-v mono" id="st-opts">—</span>
+        </div>
+        <div class="stat">
+          <span class="stat-k">Chrome 連線</span>
+          <span class="stat-v" id="st-chrome-conn">—</span>
+        </div>
+        <div class="stat">
+          <span class="stat-k">debug port</span>
+          <span class="stat-v mono" id="st-chrome-port">—</span>
+        </div>
+        <div class="stat wide">
+          <span class="stat-k">Chrome 標題</span>
+          <span class="stat-v" id="st-chrome-title">—</span>
+        </div>
+        <div class="stat wide">
+          <span class="stat-k">Chrome 網址</span>
+          <span class="stat-v mono break" id="st-chrome-url">—</span>
+        </div>
+        <div class="stat wide">
+          <span class="stat-k">Chrome profile</span>
+          <span class="stat-v mono break" id="st-chrome-profile">—</span>
+        </div>
+      </div>
+      <div class="actions">
+        <button class="btn ghost small" type="button" id="btn-targets" title="等於命令列的 --check">檢查 Chrome 分頁</button>
+      </div>
+      <div class="msg" id="targets-msg" role="status"></div>
+    </div>
+
+    <div class="card" id="stop-card" hidden>
+      <h2>停止現場（上一次停止）</h2>
+      <div class="kv" id="stop-kv"></div>
+      <p class="help">截圖與 JSON 只是檔案名稱（為避免讀取遊戲畫面，這裡不顯示圖片內容）。</p>
+    </div>
+
+    <div class="card">
+      <h2>最近動作（最多 20 筆）</h2>
+      <ul class="trail" id="st-trail"></ul>
+    </div>
+  </section>
+
+  <!-- ==================== 日誌 ==================== -->
+  <section class="panel" id="panel-log" role="tabpanel" aria-label="日誌" hidden>
+    <div class="card">
+      <h2>即時日誌</h2>
+      <div class="toolbar">
+        <input type="search" id="log-q" class="grow" placeholder="過濾已收到的行（不分大小寫）" autocomplete="off">
+        <select id="log-level" title="warn 依後端語意包含 error">
+          <option value="all">全部級別</option>
+          <option value="info">info</option>
+          <option value="warn">warn（含 error）</option>
+          <option value="error">error</option>
+        </select>
+        <label class="check inline"><input type="checkbox" id="log-autoscroll" checked> <span>自動捲動</span></label>
+        <button class="btn ghost small" type="button" id="log-clear" title="只清畫面，緩衝仍保留；切換過濾條件會重新出現">清空顯示</button>
+        <button class="btn ghost small" type="button" id="log-mark">插入標記</button>
+        <button class="btn ghost small" type="button" id="log-file-search">搜尋整個 log 檔</button>
+        <a class="btn ghost small" id="log-download" href="#" download>下載 log</a>
+      </div>
+      <div class="log-stats muted" id="log-stats">—</div>
+      <div class="log-view" id="log-view" role="log" aria-live="off"></div>
+    </div>
+
+    <div class="card" id="log-file-panel" hidden>
+      <h2>整份 log 檔搜尋結果</h2>
+      <div class="log-stats muted" id="log-file-info"></div>
+      <div class="log-view" id="log-file-list" role="log"></div>
+      <div class="actions">
+        <button class="btn ghost small" type="button" id="log-file-close">關閉結果</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== 設定 ==================== -->
+  <section class="panel" id="panel-config" role="tabpanel" aria-label="設定" hidden>
+    <div class="card">
+      <h2>設定檔</h2>
+      <div class="toolbar">
+        <button class="btn primary small" type="button" id="cfg-save">儲存</button>
+        <button class="btn warn small" type="button" id="cfg-reset">還原預設</button>
+        <button class="btn ghost small" type="button" id="cfg-export">匯出 JSON</button>
+        <label class="btn ghost small" for="cfg-file">匯入 JSON</label>
+        <input type="file" id="cfg-file" accept=".json,application/json" hidden>
+        <button class="btn ghost small" type="button" id="cfg-reload">重新載入</button>
+      </div>
+      <div class="log-stats muted" id="cfg-status">尚未載入。</div>
+      <div class="msg" id="cfg-msg" role="status"></div>
+    </div>
+    <div id="cfg-form"></div>
+  </section>
+
+  <!-- ==================== 說明 ==================== -->
+  <section class="panel" id="panel-help" role="tabpanel" aria-label="說明" hidden>
+    <div class="card">
+      <h2>使用說明與注意事項</h2>
+      <ul class="help-list">
+        <li><b>不要最小化 Chrome</b>：最小化會讓 rAF 停止、畫面不更新；放到後面、放到另一邊、甚至放到螢幕外都沒有問題。</li>
+        <li><b>驗證頁會自動安全停止</b>：偵測到 CAPTCHA／驗證頁時會立刻停止所有輸入，並留下完整案發現場（截圖、JSON、最近動作），請手動處理後再重新開始。</li>
+        <li><b>debug port 等於完全控制</b>：只要那個 Chrome 開著 debug port，本機的任何程式都能完全控制它。不用就把它關掉（預設會在結束時收掉「本次啟動的」那一個）。</li>
+        <li><b>Chrome 不能用預設 profile 開 remote debugging</b>：一定要用獨立資料夾（本專案用 <code>chrome-profile/</code>，登入狀態已經在裡面）。</li>
+        <li><b>未確認バトル</b>：累積 5 件以上就無法參加任何 multi battle。預設會開場清一次、每 2 場清一次；不要隨意關掉。</li>
+        <li><b>停止流程</b>：「安全停止」等這一輪做完；「立即停止」會立刻打斷目前的等待，但仍會走完整 shutdown。已請求停止後狀態顯示「停止中…」。</li>
+        <li><b>狀態來源</b>：畫面上的數字全部來自 <code>GET /api/state</code> 與 SSE 的 <code>state</code> 事件，前端不會自己累加場數。</li>
+        <li><b>日誌</b>：即時日誌是後端 ring buffer 的內容（最多 5000 行，超過丟最舊的）；要查更早的紀錄請用「搜尋整個 log 檔」或「下載 log」。</li>
+        <li><b>設定</b>：儲存會寫入 <code>config.json</code> 並即時套用到執行中的 session（多數設定下一輪迴圈生效）；<code>advanced</code> 欄位收在「進階」折疊區。</li>
+        <li><b>本工具只供個人研究／備份用途</b>，自動化違反遊戲條款，風險自負。</li>
+        <li>若頁面顯示「請用啟動時印出的完整網址開啟」，表示 token 遺失或被拒：請改用啟動時 console 印出、結尾帶 <code>?t=…</code> 的完整網址。</li>
+      </ul>
+    </div>
+    <div class="card">
+      <h2>快捷提示</h2>
+      <ul class="help-list">
+        <li>沒在跑的時候，「安全停止／立即停止／暫停」會自動停用，不用擔心亂按。</li>
+        <li>SSE 斷線時連線燈變黃並顯示「連線中斷，重連中…」；超過 20 秒會自動改用每 3 秒輪詢 <code>GET /api/state</code> 當備援。</li>
+        <li>「清空顯示」只清畫面；「下載 log」抓的是完整的 <code>gbf_cdp.log</code>。</li>
+      </ul>
+    </div>
+  </section>
+
+</main>
+
+<div class="toasts" id="toasts" aria-live="polite"></div>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

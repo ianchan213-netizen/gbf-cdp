@@ -315,6 +315,10 @@ class FakeTab(object):
         self.expressions.append(expression)
         if 'performance.timeOrigin' in expression:
             return self.time_origin
+        # 新版把「讀網址」與「讀標題」合併成一次呼叫（GBF_INFO_JS），
+        # 這裡要排在單獨的 location.href / document.title 之前判斷。
+        if 'location.href' in expression and 'document.title' in expression:
+            return {'url': self.url, 'title': self.title}
         if 'location.href' in expression:
             return self.url
         if 'document.title' in expression:
@@ -465,6 +469,12 @@ class GameLogicTests(unittest.TestCase):
         self.assertFalse(g.is_max3_dialog(LIST_TXT))
 
     def test_max3_dialog_clicks_then_rests_then_returns_to_list(self):
+        """點 OK -> 休息 -> 回列表。
+
+        2026-12 改版：休息由「一次 `time.sleep(175~200)`」改成**可中斷的分段
+        等待**（UI 才叫得停，期間才會順便檢查驗證頁），所以這裡改成加總每一段，
+        並確認每段都夠短（＝真的可以中斷）。
+        """
         order = []
         g.TAB = FakeTab()
         with mock.patch.object(g, 'log'), \
@@ -476,10 +486,14 @@ class GameLogicTests(unittest.TestCase):
                                side_effect=lambda *a: order.append(('back',))):
             self.assertTrue(g.dismiss_max3_dialog(MAX3_TXT))
         self.assertEqual(order[0], ('ok',))
-        self.assertEqual(order[1][0], 'sleep')
-        self.assertEqual(order[2], ('back',))
+        sleeps = [item[1] for item in order if item[0] == 'sleep']
+        self.assertTrue(sleeps, '應該至少睡一次')
+        self.assertEqual(order[-1], ('back',))
         lo, hi = g.CFG['max3_rest']
-        self.assertTrue(lo <= order[1][1] <= hi)
+        total = sum(sleeps)
+        self.assertTrue(lo <= total <= hi, '總休息時間 %.1f 秒應落在 %s~%s' % (total, lo, hi))
+        self.assertTrue(all(0 < s <= 10.0 for s in sleeps),
+                        '每一段都應該是短分段（這樣才中斷得掉）：%r' % (sleeps,))
 
     def test_max3_dialog_ignores_normal_list(self):
         g.TAB = FakeTab()
@@ -518,9 +532,17 @@ class GameLogicTests(unittest.TestCase):
         items = [{'x': 304, 'y': 226, 'n': 3, 't': '12/23 23:01 シエテＨＬ'},
                  {'x': 304, 'y': 226, 'n': 2, 't': '12/23 23:00 シエテＨＬ'},
                  None]
+
+        # 只回答「清單項目」那支 JS；其他 evaluate（例如合併讀網址／標題的
+        # GBF_INFO_JS）回傳 None，才不會把 items 吃掉。
+        def fake_eval(expression, timeout=None):
+            if 'btn-multi-raid.lis-raid' in expression:
+                return items.pop(0)
+            return None
+
         with mock.patch.object(g, 'log'), mock.patch.object(g, 'page_url',
                                                            return_value=g.CFG['unclaimed_url']), \
-             mock.patch.object(g, 'evaluate', side_effect=items), \
+             mock.patch.object(g, 'evaluate', side_effect=fake_eval), \
              mock.patch.object(g, 'read_text', return_value=RESULT_TXT), \
              mock.patch.object(g, 'click_data_name', return_value=True), \
              mock.patch.object(g.time, 'sleep'):

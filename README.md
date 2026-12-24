@@ -76,6 +76,68 @@ python gbf_cdp.py --max-battles 1
 python gbf_cdp.py --no-skip-cutin
 ```
 
+## 控制台（Web UI）
+
+不想記參數、想邊看日誌邊調的話，用控制台：
+
+```bat
+:: 雙擊 GBF控制台.bat，或者：
+python gbf_webui.py
+```
+
+伺服器只綁 `127.0.0.1`，啟動時會印出帶**隨機權杖**的網址並自動開瀏覽器：
+
+```
+====================================================================
+ GBF 控制台
+   網址：http://127.0.0.1:8760/?t=<隨機權杖>
+   （這條網址帶有存取權杖，等於本機控制權，請不要貼給別人）
+   停止伺服器：Ctrl+C
+====================================================================
+```
+
+![控制台狀態頁](webui/shots/status.png)
+
+| 頁面 | 內容 |
+|---|---|
+| 控制 | 開始／安全停止／立即停止／暫停、執行選項、即時狀態（階段、場數、回合、候選卡、輪詢次數、innerText 次數、長動畫跳過、休息倒數、最近動作／錯誤、Chrome 連線）、停止現場、最近 20 筆動作 |
+| 日誌 | SSE 即時日誌（搜尋、級別過濾、自動捲動、下載 log、搜尋整份 log 檔、插入標記） |
+| 設定 | 45 個設定欄位（依分組、校準用的座標收在「進階」折疊區）、儲存／還原預設／匯出／匯入 JSON |
+| 說明 | 注意事項與快捷提示 |
+
+![控制台日誌頁](webui/shots/log.png)
+![控制台設定頁](webui/shots/config.png)
+
+**「安全停止」與「立即停止」的差別**：
+
+| 按鈕 | 行為 |
+|---|---|
+| 安全停止 | 這一輪做完，先回到「救援依頼一覧」再收尾（不會多留一件未確認バトル） |
+| 立即停止 | 立刻中斷目前的等待（包含 175～200 秒的「最大3つ」休息），不再送出任何輸入，但仍走完整 shutdown |
+
+「暫停」＝下一輪迴圈起不再送出新的輸入，連線與 Chrome 都保留，按「繼續」就恢復。
+
+### 安全性
+
+- 只綁 `127.0.0.1`，不對外網開放
+- 每次啟動一組隨機 token，`/api/*` 全部要帶（除錯可以用 `--token` 固定）
+- 另外檢查 `Host` 標頭（擋 DNS rebinding）與 POST 的 `Origin`（擋跨站請求）
+- **沒有新增任何 pip 套件**：`http.server` + SSE；前端是純 HTML／CSS／vanilla JS，
+  **沒有任何 CDN 或外部資源**，可以完全離線使用
+- 完整 API 契約：[`webui/API.md`](webui/API.md)
+
+### 控制台自己的參數
+
+```bat
+python gbf_webui.py --port 9000        :: 換 port（被占用會自動往下找）
+python gbf_webui.py --no-browser       :: 不要自動開瀏覽器
+python gbf_webui.py --config D:\gbf-config.json
+python gbf_webui.py --verbose          :: 印出每個 HTTP 請求
+```
+
+> 控制台不會替你決定要不要開 Chrome：按「開始」之後走的是與命令列版**完全相同**的
+> `gbf_cdp.run_session()`，參數也一一對應。
+
 ## ⚠️ 兩個一定要知道的實測限制
 
 ### 1. Chrome 不准用「預設 profile」開 remote debugging
@@ -281,6 +343,56 @@ div.btn-multi-raid              ← 卡片本體
 新 document 都會變），完全不需要寫任何東西到頁面。`test_cdp.py` 裡有一條結構性測試，
 直接掃 `gbf_cdp.py` 確認不存在任何 `window.<name> =` 的寫入。
 
+## R3（2026-12）：控制台與可控化改造
+
+### R3-1. 真的叫得停：合作式停止與可中斷的等待
+
+舊版只有 console 的 `Ctrl+C`，而且 `time.sleep(175~200)`（「最大3つ」休息）與
+90 秒的戰鬥等待**完全無法中斷** —— UI 的停止鈕按下去要等三分鐘才有反應。
+
+現在所有等待都走 `gbf_runtime.sleep_i()`：**固定分段**（每段 ≤ 0.25 秒）檢查停止
+旗標，所以任何等待都能在 0.25 秒內回應。「立即停止」靠 `check_stop()` 在每個等待點
+拋 `StopRequested`，一路回到 `run_session()` 收尾。
+
+| | 舊版 | 現在 |
+|---|---|---|
+| `Ctrl+C` | 直接跳出（但換到別的執行緒就沒用） | 走完整收尾流程 |
+| 別的執行緒叫停 | 做不到 | `safe`（做完這輪）／`now`（立刻）兩種 |
+| 175~200 秒休息 | 無法中斷、也沒在檢查任何東西 | 每 0.25 秒檢查停止，**每 10 秒順便檢查一次驗證頁** |
+| 暫停 | 沒有 | 有（下一輪迴圈起不再送輸入） |
+| 停止後的現場 | 只有 `stop_*.json` 與 console | 同時推到 UI（`state.stop`）與即時日誌 |
+
+> 休息期間檢查驗證頁是順手補上的洞：那正是閒置、請求量突然下降的時候，也是最容易
+> 被丟驗證頁的時候 —— 舊版那 200 秒完全沒有在檢查。
+>
+> `sleep_i()` 刻意寫成「固定分段數」而不是「跑到 deadline 為止」：不只中斷更即時，
+> 也不會因為時鐘被凍結（或測試把 `time.sleep` mock 掉）就無限打轉。
+
+### R3-2. 降低 CDP 呼叫量與幾個實測抓到的問題
+
+| 項目 | 舊版 | 現在 |
+|---|---|---|
+| `is_gbf_page()` | 兩次 `Runtime.evaluate`（先讀網址、再讀標題），而且每次點擊前後各呼叫一次 | 合併成一次（`page_info()`）→ **最熱的路徑砍半** |
+| `PROBE_JS` | 每一輪都對同一段 50 行字串做 4 次 `.replace()`（一場約 50 輪） | 依「設定版本＋跳動畫開關」快取，編一次用到換設定為止 |
+| viewport 快取 | 只在 `bind()` 時清掉 → **執行中把 Chrome 視窗拉大／縮小，點擊座標會一直被夾在舊尺寸** | probe 順便回報尺寸（與 `getLayoutMetrics` 同義），差超過 16px 就更新 |
+| 日誌檔 | 每寫一行就 `open`/`close` 一次，而且檔案無限長大 | 單一句柄 ＋ 到 5 MB 輪替（保留 `.1`／`.2`） |
+| 日誌級別 | 沒有 | 由 `log()` 的既有習慣自動分級（`！`→warn、`！！`／`ERR`→error），呼叫端一行都不用改 |
+| `--check` | 沒有 debug Chrome 時會**順手開一個**再關掉 | 只查，不開（`chrome_targets()`） |
+| 結束狀態 | 只有一個 `stopped` | `stopped`／`error` 分開，並留下 `reason` 給 UI |
+
+### R3-3. 設定檔與線上編輯
+
+設定的預設值現在住在 `gbf_config.py`（**唯一真相來源**），命令列版與 UI 共用同一份：
+
+- `config.json`（不納入 git）只存**與預設不同**的欄位，方便手動編輯或砍掉重來
+- 每個欄位都有 `group`／`label`／`help`／型別／範圍 → UI 的設定頁是 **schema 驅動**的，
+  以後加新選項只要在 `gbf_config.py` 補一筆，前端完全不用改
+- 驗證失敗會回 `{fields: {欄位: 訊息}}`，UI 標在對應欄位旁；**壞掉的 `config.json`
+  只會讓那個欄位回到預設值並在日誌警告**，不會讓程式起不來
+- 寫檔用 `os.replace()`（先寫 `.tmp` 再換），不會寫到一半就壞掉
+- 設定的版本號只有一個來源 `RT.config_rev`（同時用來讓 `PROBE_JS` 快取失效）——
+  之前一度有兩個版本號，測試立刻抓到它們會不同步
+
 ## 長動畫跳過（**預設開啟**，`--no-skip-cutin` 可關）
 
 full-auto 的自動召喚／技能有時動畫很長。偵測到 cut-in 就會 `Page.reload`，
@@ -340,21 +452,36 @@ full-auto 的自動召喚／技能有時動畫很長。偵測到 cut-in 就會 `
 |---|---|
 | `gbf_cdp.py` | 主程式（遊戲流程 + CDP 輸入／DOM 讀取） |
 | `cdp.py` | 標準庫 WebSocket + CDP client、Chrome 探測／啟動、書籤讀取 |
+| `gbf_runtime.py` | 執行期狀態匯流排：日誌 ring buffer／訂閱、階段與統計、可中斷的等待、log 輪替 |
+| `gbf_config.py` | 設定的唯一真相來源：預設值、schema（UI 設定頁靠它渲染）、驗證、`config.json` 讀寫 |
+| `gbf_webui.py` | 控制台伺服器（`http.server` + SSE + token 驗證），**零新增 pip 套件** |
+| `webui/` | 控制台前端（`index.html`／`app.js`／`style.css`）與 API 契約 `API.md` |
 | `ref_turn1.png` | TURN 標籤模板（後備用；主流程已改用 DOM 讀回合） |
 | `chrome-profile/` | 獨立 Chrome profile（登入狀態；不納入 git） |
-| `GBF自動刷本CDP.bat` | 入口 |
-| `tests/test_cdp.py` | 51 個離線測試（假 WebSocket server，不需要 Chrome 和遊戲） |
+| `GBF自動刷本CDP.bat` | 入口（命令列版） |
+| `GBF控制台.bat` | 入口（控制台版，會自動開瀏覽器） |
+| `config.json` | 你改過的設定（不納入 git） |
+| `tests/test_cdp.py` | 65 個離線測試（假 WebSocket server，不需要 Chrome 和遊戲） |
+| `tests/test_webui.py` | 43 個控制台離線測試（真的起一個 localhost 伺服器來打） |
 | `tests/live_selftest.py` | 真實 Chrome 整合測試（headless／`--headed` 離屏） |
 | `tests/live_probe.py` | 真實 Chrome 驗證 `PROBE_JS` 的語法與行為（本機沒有 node，只能這樣驗） |
+| `tests/live_webui.py` | 真實 Chrome 驗證控制台（headless、走真的 REST／SSE／前端渲染） |
 
 ## 測試
 
 ```bat
-python -m unittest discover -s tests -v    :: 離線，51 項
+python -m unittest discover -s tests -v    :: 離線，108 項（65 + 43）
 python tests/live_selftest.py              :: 真 Chrome，headless（26 項）
 python tests/live_selftest.py --headed     :: 真 Chrome，真窗（放到螢幕外）
 python tests/live_probe.py                 :: 真 Chrome，驗 PROBE_JS 與 R1 誘餌（25 項）
+python tests/live_webui.py                 :: 真 Chrome，驗控制台（30 項）
+python tests/live_webui.py --shots         :: 同上，額外把四個分頁截圖存到 temp
 ```
+
+`live_webui` 實測 **30/30** 全過，包括：頁面載入且**沒有任何 JS 例外或 console error**、
+SSE 顯示已連線、後端 `RT.emit()` 的日誌即時出現在日誌頁、後端數字（場數／回合／輪詢
+次數／Chrome port）即時反映到前端、閒置與執行中的按鈕 disable 狀態都對、設定頁渲染出
+全部 45 個欄位（含「進階」折疊區）、休息倒數以 `mm:ss` 顯示、未知階段照樣顯示不爆。
 
 `live_selftest` 實測 **26/26** 全過，包括：CDP 送出的滑鼠事件是 `isTrusted: true`、
 截圖大小 == viewport 大小、`list_cards()` 解析出名稱／HP／人數、非前景時畫面照常更新。
