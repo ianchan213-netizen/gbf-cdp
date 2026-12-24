@@ -106,10 +106,15 @@ python gbf_webui.py
 > 視窗**；要關掉整個控制台，請按網頁右上角的「**結束控制台**」（正在跑的工作會先立即
 > 停止），或到工作管理員結束 `pythonw.exe`。
 >
-> 如果雙擊 `.bat` 跳出「**打開文件 - 安全警告**」，那是 Windows 對「從網路下載的檔案」
-> 加的 Mark-of-the-Web，不是程式本身。對下載的 zip 先右鍵 → 內容 → 解除封鎖再解壓，
-> 或在此資料夾的 PowerShell 執行
-> `Get-ChildItem -Recurse -File | Unblock-File`，之後就不會再跳。
+> 如果雙擊 `.bat`／`.vbs` 跳出「**打開文件 - 安全警告**」：
+> - 一般是 Windows 對「從網路下載的檔案」加的 Mark-of-the-Web。對下載的 zip 先右鍵 →
+>   內容 → 解除封鎖再解壓，或在此資料夾的 PowerShell 執行
+>   `Get-ChildItem -Recurse -File | Unblock-File`。
+> - **在 DeepSeek Harness 的 `default-workspace` 裡**：整個資料夾被 sandbox 標成
+>   `Mandatory Label\Low Mandatory Level`，Windows 會把裡面雙擊的 `.bat`／`.vbs`
+>   當成 Internet zone（沒有 Zone.Identifier，`Unblock-File` 也無效）。請用桌面的
+>   **「GBF 控制台」捷徑**（直接跑 `pythonw.exe "gbf_webui.py"`，不經過 workspace
+>   裡的腳本），或把 repo 移到一般（非 Low integrity）資料夾。
 
 | 頁面 | 內容 |
 |---|---|
