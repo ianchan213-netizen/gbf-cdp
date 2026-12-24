@@ -81,11 +81,15 @@ python gbf_cdp.py --no-skip-cutin
 不想記參數、想邊看日誌邊調的話，用控制台：
 
 ```bat
-:: 雙擊 GBF控制台.bat，或者：
+:: 推薦：雙擊 GBF控制台.vbs（完全不會出現 console 視窗）
+:: 或雙擊 GBF控制台.bat（短暫閃一下 cmd 視窗就自動消失）
+:: 或者直接跑：
 python gbf_webui.py
 ```
 
-伺服器只綁 `127.0.0.1`，啟動時會印出帶**隨機權杖**的網址並自動開瀏覽器：
+伺服器只綁 `127.0.0.1`，啟動時會把帶**隨機權杖**的網址自動開在瀏覽器，也會寫進
+`webui_url.txt`（分頁不小心關掉時可以再複製回來）。直接跑 `python gbf_webui.py`
+還會在 console 印出：
 
 ```
 ====================================================================
@@ -97,6 +101,15 @@ python gbf_webui.py
 ```
 
 ![控制台狀態頁](webui/shots/status.png)
+
+> 用 `GBF控制台.bat`／`GBF控制台.vbs` 啟動時是背景的 `pythonw.exe`，**沒有 console
+> 視窗**；要關掉整個控制台，請按網頁右上角的「**結束控制台**」（正在跑的工作會先立即
+> 停止），或到工作管理員結束 `pythonw.exe`。
+>
+> 如果雙擊 `.bat` 跳出「**打開文件 - 安全警告**」，那是 Windows 對「從網路下載的檔案」
+> 加的 Mark-of-the-Web，不是程式本身。對下載的 zip 先右鍵 → 內容 → 解除封鎖再解壓，
+> 或在此資料夾的 PowerShell 執行
+> `Get-ChildItem -Recurse -File | Unblock-File`，之後就不會再跳。
 
 | 頁面 | 內容 |
 |---|---|
@@ -580,10 +593,11 @@ full-auto 的自動召喚／技能有時動畫很長。偵測到 cut-in 就會 `
 | `ref_turn1.png` | TURN 標籤模板（後備用；主流程已改用 DOM 讀回合） |
 | `chrome-profile/` | 獨立 Chrome profile（登入狀態；不納入 git） |
 | `GBF自動刷本CDP.bat` | 入口（命令列版） |
-| `GBF控制台.bat` | 入口（控制台版，會自動開瀏覽器） |
+| `GBF控制台.bat` | 入口（控制台版；用 `pythonw` 背景啟動、自動開瀏覽器，不保留 console 視窗） |
+| `GBF控制台.vbs` | 無視窗啟動器：用隱藏視窗執行上面的 bat，連 cmd 閃一下都不會 |
 | `config.json` | 你改過的設定（不納入 git） |
 | `tests/test_cdp.py` | 117 個離線測試（假 WebSocket server，不需要 Chrome 和遊戲；含 10 個「全新使用者」） |
-| `tests/test_webui.py` | 53 個控制台離線測試（真的起一個 localhost 伺服器來打） |
+| `tests/test_webui.py` | 54 個控制台離線測試（真的起一個 localhost 伺服器來打） |
 | `tests/live_selftest.py` | 真實 Chrome 整合測試（headless／`--headed` 離屏） |
 | `tests/live_probe.py` | 真實 Chrome 驗證 `PROBE_JS` 的語法與行為（本機沒有 node，只能這樣驗） |
 | `tests/live_webui.py` | 真實 Chrome 驗證控制台（headless、走真的 REST／SSE／前端渲染） |
@@ -592,7 +606,7 @@ full-auto 的自動召喚／技能有時動畫很長。偵測到 cut-in 就會 `
 ## 測試
 
 ```bat
-python -m unittest discover -s tests -v    :: 離線，170 項（117 + 53）
+python -m unittest discover -s tests -v    :: 離線，171 項（117 + 54）
 python tests/live_selftest.py              :: 真 Chrome，headless（26 項）
 python tests/live_selftest.py --headed     :: 真 Chrome，真窗（放到螢幕外）
 python tests/live_probe.py                 :: 真 Chrome，驗 PROBE_JS、R1 誘餌與救援設定切換（38 項）

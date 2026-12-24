@@ -951,6 +951,15 @@
           'ok');
       });
     });
+
+    const btnShutdown = $('btn-shutdown');
+    if (btnShutdown) btnShutdown.addEventListener('click', () => {
+      if (!window.confirm('結束控制台會關閉這個伺服器（正在執行的流程會先立即停止）。確定要繼續嗎？')) return;
+      withPending('shutdown', async () => {
+        await api('/api/shutdown', { method: 'POST', body: {} });
+        setMsg('control-msg', '控制台已關閉，可以關閉這個分頁了。', 'ok');
+      });
+    });
   }
 
   /* ------------------------------------------------------------------

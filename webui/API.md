@@ -395,6 +395,14 @@ Next 到結果畫面後，直接回目標 supporter 網址重開下一輪（進�
 
 回應：`{"ok": true, "paused": true}`。
 
+### `POST /api/shutdown`
+
+關閉整個控制台伺服器（網頁右上角「結束控制台」按鈕就是送這個）：先回回應，再
+立即停止正在跑的流程（等待它的 shutdown，最多 15 秒），最後停止 HTTP server。
+背景用 `pythonw` 啟動、沒有 console 視窗可以按 Ctrl+C 時，就是用這個端點關掉。
+
+回應：`{"ok": true, "message": "控制台即將關閉"}`。
+
 ### `POST /api/log/mark`
 
 在 log 裡插一條分隔訊息（例如「測試開始」），方便之後回看：

@@ -564,6 +564,26 @@ class Handler(BaseHTTPRequestHandler):
         RT.emit('控制台：%s' % ('已暫停（不會再送出新的輸入）' if paused else '已恢復'))
         self._json({'ok': True, 'paused': paused})
 
+    def api_shutdown(self):
+        """關閉控制台伺服器（隱形啟動時，網頁的「結束控制台」按鈕就是 Ctrl+C）。"""
+        httpd = self.server
+        self._json({'ok': True, 'message': '控制台即將關閉'})
+
+        def _bye():
+            time.sleep(0.35)              # 先讓上面的回應送出去
+            try:
+                if SESSIONS.running:
+                    RT.request_stop('now')
+                    SESSIONS.wait(15)
+            except Exception:
+                pass
+            try:
+                httpd.shutdown()
+            except Exception:
+                pass
+
+        threading.Thread(target=_bye, daemon=True).start()
+
     # ---- Chrome ----
     def api_chrome_targets(self):
         info = gbf_cdp.chrome_targets(port=RT.chrome.get('port'))
@@ -585,6 +605,7 @@ _ROUTES = {
     ('POST', '/api/one_cycle'): Handler.api_one_cycle,
     ('POST', '/api/stop'): Handler.api_stop,
     ('POST', '/api/pause'): Handler.api_pause,
+    ('POST', '/api/shutdown'): Handler.api_shutdown,
     ('GET', '/api/chrome/targets'): Handler.api_chrome_targets,
 }
 
@@ -637,6 +658,13 @@ def serve(port=None, token=None, open_browser=True, verbose=False, config=None):
     print('   停止伺服器：Ctrl+C')
     print('=' * 68)
     sys.stdout.flush()
+
+    # pythonw 沒有 console 可看網址；把帶 token 的完整網址留在 repo 裡，分頁關掉也找得回來。
+    try:
+        with open(os.path.join(HERE, 'webui_url.txt'), 'w', encoding='utf-8') as f:
+            f.write(url + '\n')
+    except OSError as e:
+        print('（無法寫入 webui_url.txt：%r）' % (e,))
 
     if open_browser:
         threading.Thread(target=lambda: _open(url), daemon=True).start()

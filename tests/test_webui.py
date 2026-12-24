@@ -676,6 +676,16 @@ class SessionControlTests(BaseCase):
         self.assertEqual(gbf_runtime.RT.stop_mode, 'now')
         gbf_webui.SESSIONS.wait(5)
 
+    def test_shutdown_api_stops_the_console_server(self):
+        status, data = self.server.json('POST', '/api/shutdown', {})
+        self.assertEqual(status, 200)
+        self.assertIs(data['ok'], True)
+        deadline = time.time() + 5
+        while time.time() < deadline and self.server.thread.is_alive():
+            time.sleep(0.05)
+        self.assertFalse(self.server.thread.is_alive(),
+                         'shutdown API 應讓 serve_forever 結束')
+
 
 # ===================== Chrome 查詢 =====================
 class ChromeTests(BaseCase):
@@ -719,7 +729,8 @@ class FrontendAssetTests(BaseCase):
                        'value="2"', 'value="3"', 'value="4"', 'id="st-preset"',
                        'id="start-options-hint"', 'id="btn-one-cycle"',
                        'id="btn-one-cycle-loop"', 'id="one-cycle-msg"',
-                       'id="one-cycle-url"', '/#quest/supporter/104061/3', 'TURN 2'):
+                       'id="one-cycle-url"', '/#quest/supporter/104061/3', 'TURN 2',
+                       'id="btn-shutdown"'):
             self.assertIn(needle, index)
         status, raw, _headers = self.server.request('GET', '/static/app.js', token=None)
         self.assertEqual(status, 200)
@@ -728,7 +739,7 @@ class FrontendAssetTests(BaseCase):
                        'START_OPTIONS_KEY', 'restoreStartOptions', 'saveStartOptions',
                        '/api/one_cycle', 'btn-one-cycle', 'btn-one-cycle-loop',
                        'one-cycle-msg', 'submitOneCycle', 'readOneCycleUrl',
-                       'one-cycle-url'):
+                       'one-cycle-url', '/api/shutdown', 'btn-shutdown'):
             self.assertIn(needle, app)
 
     def test_index_and_assets_are_served(self):
