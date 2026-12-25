@@ -700,6 +700,12 @@ def battle_state():
         return {}
 
 
+def check_live_challenge():
+    """每次 click 前做不可略過的即時驗證檢查；讀取失敗時讓呼叫端停止動作。"""
+    check_challenge(_battle_state_raw())
+    read_text()
+
+
 def turn_number(state=None):
     """現在第幾回合（讀 DOM）；讀不到回傳 None。"""
     st = state if state is not None else battle_state()
@@ -838,6 +844,7 @@ def click_viewport(tx, ty, jit=4, label=None):
     if not is_gbf_page():
         log('！現在不是 GBF 分頁 -> 不點擊')
         return False
+    check_live_challenge()
     width, height = viewport()
     tx += random.randint(-jit, jit)
     ty += random.randint(-jit, jit)
@@ -849,6 +856,8 @@ def click_viewport(tx, ty, jit=4, label=None):
         log('！點擊前分頁已經不是 GBF -> 不點擊')
         return False
     check_stop()
+    # hover 期間也可能彈出驗證；mousePressed 之前再檢查一次，擋住下一個遊戲動作。
+    check_live_challenge()
     _dispatch('mousePressed', tx, ty, 1, 'left', 1)
     sleep_i(rnd(0.03, 0.08))
     _dispatch('mouseReleased', tx, ty, 0, 'left', 1)
@@ -994,14 +1003,7 @@ def click_ok(fallback=None):
     if click_text('OK'):
         return True
     if fallback:
-        # 座標 fallback 之前再檢查一次，避免未知彈窗（尤其遊戲內驗證）被盲點。
-        check_challenge(battle_state())
-        try:
-            read_text()
-        except CaptchaDetected:
-            raise
-        except Exception:
-            pass
+        # click_viewport 會在 mousePressed 前重新檢查驗證狀態，未知彈窗不會被盲點。
         log('沒有 OK 元素 -> 用座標', fallback)
         return click_viewport(*fallback)
     return False
