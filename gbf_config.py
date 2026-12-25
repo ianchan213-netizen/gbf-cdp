@@ -50,6 +50,8 @@ DEFAULTS = {
 
     'captcha_markers': (
         'access verification', 'enter the verification below', 'enter verification here',
+        'players who have continuously accessed the game',
+        'required to verify access', '画像認証', '認証文字を入力してください',
         'verify you are human', 'just a moment', 'checking your browser',
         'captcha', 'recaptcha', 'hcaptcha', 'cf-challenge',
         'ロボットではありません', '人機驗證', '驗證碼', '請完成驗證',

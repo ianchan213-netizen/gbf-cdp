@@ -82,6 +82,12 @@ CHALLENGE_URL_RE = re.compile(
 CHALLENGE_MARK_SELS = (
     '[class*=captcha]', '[id*=captcha]', '[data-sitekey]',
     '.g-recaptcha', '#cf-wrapper', '#challenge-form', '[id*=challenge-form]',
+    'input[placeholder*="verification" i]',
+    'textarea[placeholder*="verification" i]',
+    'input[aria-label*="verification" i]',
+    'textarea[aria-label*="verification" i]',
+    'input[placeholder*="認証"]', 'textarea[placeholder*="認証"]',
+    'input[aria-label*="認証"]', 'textarea[aria-label*="認証"]',
 )
 
 try:
@@ -356,6 +362,8 @@ def challenge_signals(state):
             out.append('iframe=%s' % (src or '')[:120])
     for mark in (state.get('marks') or []):
         out.append('dom=%s' % mark)
+    if state.get('verification_form'):
+        out.append('visible verification input/send form')
     return out
 
 
@@ -602,6 +610,31 @@ PROBE_JS = """
       try { if (document.querySelector(s)) marks.push(s); } catch (e) {}
     });
   } catch (e) {}
+  // Game内の画像認証は canvas に描かれ、innerText に出ないことがある。
+  // 入力欄と Send／送信ボタンというフォーム構造だけを確認し、画像や文字列は読まない。
+  let verificationForm = false;
+  try {
+    const controls = Array.prototype.filter.call(
+      document.querySelectorAll('input, textarea, button, [role="button"]'), vis);
+    const fields = controls.filter(function (el) {
+      return el.tagName === 'INPUT' || el.tagName === 'TEXTAREA';
+    });
+    const sends = controls.some(function (el) {
+      const label = [el.textContent, el.value, el.getAttribute('aria-label'),
+                     el.getAttribute('title')].join(' ').trim();
+      return /(^|\\s)(send|submit)(\\s|$)|送信/i.test(label);
+    });
+    const markedField = fields.some(function (el) {
+      const label = [el.getAttribute('placeholder'), el.getAttribute('aria-label'),
+                     el.getAttribute('name'), el.getAttribute('title'),
+                     el.getAttribute('autocomplete')].join(' ');
+      return /verification|captcha|認証/i.test(label);
+    });
+    const textField = fields.some(function (el) {
+      return el.tagName === 'TEXTAREA' || !el.type || el.type === 'text';
+    });
+    verificationForm = markedField || (textField && sends);
+  } catch (e) {}
   const cutin = [];
   try {
     __CUTIN_SELS__.forEach(function (s) {
@@ -623,6 +656,7 @@ PROBE_JS = """
     h: document.documentElement ? document.documentElement.clientHeight : 0,
     frames: frames,
     marks: marks,
+    verification_form: verificationForm,
     cutin: cutin.join(' ').slice(0, 300)
   };
 })()
@@ -960,6 +994,14 @@ def click_ok(fallback=None):
     if click_text('OK'):
         return True
     if fallback:
+        # 座標 fallback 之前再檢查一次，避免未知彈窗（尤其遊戲內驗證）被盲點。
+        check_challenge(battle_state())
+        try:
+            read_text()
+        except CaptchaDetected:
+            raise
+        except Exception:
+            pass
         log('沒有 OK 元素 -> 用座標', fallback)
         return click_viewport(*fallback)
     return False
